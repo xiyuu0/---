@@ -307,6 +307,11 @@ function makeRenderer(canvas,initialQuality) {
   renderer.shadowMap.autoUpdate=false;
   const hdr=renderer.extensions.has('EXT_color_buffer_float')||renderer.extensions.has('EXT_color_buffer_half_float');
   const gl=renderer.getContext();
+  // Windows WebKit can detach a presented WebGL layer when its backing
+  // dimensions change. Keep only that port's display buffer stable. The
+  // scene, depth, camera and touch coordinates always follow the viewport.
+  const fixedLayer=navigator.platform==='Win32'&&typeof window.WebKitPoint==='function';
+  let presented=false;
   const samples=gl.getInternalformatParameter(gl.RENDERBUFFER,hdr?gl.RGBA16F:gl.RGBA8,gl.SAMPLES);
   const maxAA=Math.max(0,...Array.from(samples||[]).filter(n=>n<=4&&n<=renderer.capabilities.maxSamples));
   const scene=new T.Scene(),camera=new T.PerspectiveCamera(55,1,.025,55);
@@ -372,10 +377,25 @@ function makeRenderer(canvas,initialQuality) {
     const maxPixels=[7.5e5,1.6e6,3.65e6][tier];
     ratio=Math.min(Math.max(1,devicePixelRatio)*(tier===0?.83:1),[1.1,1.65,2.2][tier],Math.sqrt(maxPixels/(w*h)));
     width=Math.max(1,Math.floor(w*ratio));height=Math.max(1,Math.floor(h*ratio));
-    renderer.setSize(width,height,false);
+    if(fixedLayer){
+      if(!presented){
+        const edge=Math.min(1536,Math.ceil(Math.sqrt(width*height)*1.17));
+        renderer.setSize(edge,edge,false);presented=true;
+      }
+    }else if(canvas.width!==width||canvas.height!==height){
+      renderer.setSize(width,height,false);
+    }
     camera.aspect=w/h;camera.updateProjectionMatrix();
     target.setSize(width,height);a.setSize(Math.ceil(width/4),Math.ceil(height/4));b.setSize(a.width,a.height);
     uniforms.px.value.set(1/width,1/height);
+  }
+  function photo(){
+    render(0);
+    if(!fixedLayer)return canvas.toDataURL('image/jpeg',.94);
+    const picture=document.createElement('canvas');
+    picture.width=width;picture.height=height;
+    picture.getContext('2d').drawImage(canvas,0,0,width,height);
+    return picture.toDataURL('image/jpeg',.94);
   }
   function setTier(n){
     tier=n;
@@ -391,7 +411,7 @@ function makeRenderer(canvas,initialQuality) {
     resize();
   }
   function setQuality(q){
-    quality=q;
+    quality=q;lastDraw=slow=frames=0;
     setTier(q==='auto'?(mobile?1:2):({low:0,medium:1,high:2}[q]??1));
   }
   const applyLight=lighting({sky,sun,fill,warm,worklight,scene,uniforms,hdr,renderer});
@@ -413,13 +433,18 @@ function makeRenderer(canvas,initialQuality) {
     if(change||dynamic)renderer.shadowMap.needsUpdate=true;
   }
   let lastDraw=0,slow=0,frames=0;
-  function render(focus=0){
-    const now=performance.now(),delta=now-lastDraw;lastDraw=now;
-    if(quality==='auto'&&tier>0&&frames>45&&!document.hidden&&delta<160){
-      slow=clamp(slow+(delta>49?1:-.65),0,50);
-      if(slow>36){setTier(tier-1);slow=0;frames=0}
-    }
-    frames++;
+  function render(focus=0,sample=true,stable=true){
+    // Menus and ambient idle frames are capped deliberately. Ignore these,
+    // hidden tabs and one-off startup work. Count sustained *very* low rates
+    // too. Rebuilding targets mid-pour would hide the player's stopping cue.
+    const now=performance.now(),delta=now-lastDraw;
+    if(quality==='auto'&&tier>0&&sample&&!document.hidden){
+      if(lastDraw&&++frames>16&&delta>0&&delta<600){
+        slow=clamp(slow+(delta>96?2:delta>53?1:-.7),0,40);
+        if(stable&&slow>=26){setTier(tier-1);slow=0;frames=0}
+      }
+      lastDraw=now;
+    }else lastDraw=0;
     renderer.info.reset();
     renderer.setRenderTarget(target);
     renderer.render(scene,camera);
@@ -439,7 +464,7 @@ function makeRenderer(canvas,initialQuality) {
     frame++;
   }
   setQuality(initialQuality||'auto');season();
-  return {renderer,scene,camera,render,setQuality,resize,season,zone,capture,dissolve,sun,warm,worklight,post,get tier(){return tier},get ratio(){return ratio},mobile};
+  return {renderer,scene,camera,render,photo,setQuality,resize,season,zone,capture,dissolve,sun,warm,worklight,post,get tier(){return tier},get ratio(){return ratio},mobile};
 }
 
 return {makeRenderer};})();
@@ -450,7 +475,7 @@ const M9=(()=>{
 // The empty space inside the heart is a steaming cup. View box 100 × 92.
 // Public byline in Settings. Fill only the fields the author chooses to publish.
 const creator={name:'',instagram:'',threads:''};
-const release='0.7.3';
+const release='0.7.4';
 const shopName='友心茶餐廳';
 const shopShort='友心';
 const shopLettering='YAU SUM CAFE';
@@ -1312,7 +1337,7 @@ const signals={
 const comments={
   blanch:['再煮耐少少會啱我多啲。','個口感啱啱好！','下次早少少撈起吖。'],
   broth:['下次畀多啲湯我吖。','啖湯好鮮甜！','下次少返啲湯就啱喇。'],
-  milk:['下次加多啲奶吖。','奶同茶啱啱好！','下次少返啲奶吖。'],
+  milk:['下次加多啲奶吖。','奶同茶啱啱好呀！','下次少返啲奶吖。'],
   syrup:['再甜少少就好喇。','甜度啱晒我！','下次落少啲糖水吖。'],
   brew:['茶底再濃啲就正喇。','茶味好香！','茶味重咗少少喎。'],
   coffee:['咖啡味可以重啲。','咖啡夠香喎！','咖啡味重咗少少。'],
@@ -5745,8 +5770,9 @@ function workView(station,aspect,prop){
   // Leave room below the board for the controls and the phone's gesture bar.
   const short=portrait?0:Math.max(0,Math.min(1,(414-innerHeight)/112));
   const compact=portrait&&prop?.name!=='finish'?Math.max(0,Math.min(1,(630-innerHeight)/110)):0;
+  const square=aspect<=1&&prop?.name!=='finish'?Math.max(0,Math.min(1,(500-innerHeight)/95)):0;
   return {pos:[-center-px,Y+aim+d*Math.sin(angle),Z-.024-d*Math.cos(angle)],
-    target:[-center-px,Y+aim-.074*short,Z-.024],fov:Math.min(88,fov+10.5*short+11*compact)};
+    target:[-center-px,Y+aim-.074*short-.093*square,Z-.024],fov:Math.min(88,fov+10.5*short+11*compact+5*square)};
 }
 function backsplash(p){
   const g=group(p);
@@ -7812,10 +7838,13 @@ function neighbour(parent,id,opts={}){
   const cadence=(who.wrinkles?3.66:4.19)+identity%8*.104;
   const accent=[.78,.49,.93,.56,.79,.39,.82,.64,.72,.42,.89,.49];
   const roundness=[.11,.72,.16,.13,.84,.27,.12,.58,.26,.47,.08,.19];
-  let age=0,talking=0,phrase=0,watch=0,look=0,reaction=0,mood=0;
+  let age=0,talking=0,phrase=0,watch=0,look=0,reaction=0,mood=0,monitor=null;
   function update(dt,time,still=false){
     pose?.reset();
-    age+=dt;talking=Math.max(0,talking-dt);
+    age+=dt;
+    const frame=monitor?.();
+    if(monitor&&!frame){talking=0;monitor=null}
+    else talking=frame?Math.max(.19,phrase-frame.elapsed):Math.max(0,talking-dt);
     const t=time+seed;
     const cycle=(t*1.038)%4.212;
     const hello=still||seated?0:wave(age,.17,1.82);
@@ -7826,12 +7855,14 @@ function neighbour(parent,id,opts={}){
     reaction=Math.max(0,reaction-dt);
     // Speech starts with a soft attack. Accents, short breaths and lip
     // rounding are keyed to this phrase rather than the global clock.
-    const elapsed=phrase-talking,beat=elapsed*cadence+.058*Math.sin(7.45*elapsed);
+    const elapsed=frame?.elapsed??(phrase-talking),beat=elapsed*cadence+.058*Math.sin(7.45*elapsed);
     const pulse=Math.floor(beat),within=beat-pulse,index=(pulse+identity)%accent.length;
     const pause=pulse%8===5||pulse%13===10;
-    const speaking=still?0:smooth(talking/.168)*smooth(elapsed/.049);
+    const speaking=still||frame?.index===-1?0:smooth(talking/.168)*smooth(elapsed/.049);
     const vowel=wave(within,.016,.989)**.77;
-    const voice=speaking*(pause?.023:.067+accent[index]*vowel);
+    // Recorded lines follow the decoded voice, including breaths. Direct
+    // media and installed voices without samples retain the authored rhythm.
+    const voice=speaking*(frame?.level==null?(pause?.023:.067+accent[index]*vowel):frame.level*(.79+.15*vowel));
     const round=roundness[index]*voice;
     const tasting=mood?(still?1:range(1.94-reaction,0,.37)*Math.max(smooth(reaction/.44),.38*speaking)):0;
     const unhappy=mood>0&&mood<4?(mood===3?.44:mood===2?.84:1)*tasting:0;
@@ -7872,8 +7903,8 @@ function neighbour(parent,id,opts={}){
       arms[0].elbow.rotation.x=still?0:-.007+.006*Math.cos(2.1*t);
     }
   }
-  function speak(seconds=2,rating=0){
-    phrase=talking=seconds;mood=rating;reaction=rating?1.94:0;
+  function speak(seconds=2,rating=0,read=null){
+    monitor=read;phrase=talking=seconds;mood=rating;reaction=rating?1.94:0;
   }
   function reachBell(reach,press){
     const {arm,elbow,shape}=arms[1];
@@ -7931,7 +7962,7 @@ function neighbour(parent,id,opts={}){
     head.rotation.x+=.033*amount;
   }
   update(0,0);
-  return {root,update,speak,stride,ringCounter,bellPad,pose,lookAtTray(){watch=2.32},reset(greet=true){pose?.reset(true);age=greet?0:3;phrase=talking=0;watch=0;look=0;reaction=mood=0}};
+  return {root,update,speak,stride,ringCounter,bellPad,pose,lookAtTray(){watch=2.32},reset(greet=true){pose?.reset(true);age=greet?0:3;monitor=null;phrase=talking=0;watch=0;look=0;reaction=mood=0}};
 }
 function tabbyCoat(){
   const fur=texture('ginger tabby',512,256,(c,w,h)=>{
@@ -9818,8 +9849,8 @@ function streetLife(R,cafe,cook,audio){
       actor(id);
       const fresh=guest!==crowd[id]||s.phase==='arrival';
       guest=crowd[id];guest.root.visible=true;
-      if(fresh&&!finishingRing){guest.reset(s.phase==='arrival');if(s.phase==='arrival')guest.speak(2.8)}
-      if(s.phase==='thanks')guest.speak(2.3,s.today.at(-1)?.stars);
+      if(fresh&&!finishingRing){guest.reset(s.phase==='arrival');if(s.phase==='arrival'&&!audio?.voice.active)guest.speak(2.8)}
+      if(s.phase==='thanks'&&!audio?.voice.active)guest.speak(2.3,s.today.at(-1)?.stars);
     }else guest=null;
     if(travel==='exit'&&leaving&&!floor.people.some(p=>p.model===leaving))path.start(leaving,true);
     if(travel==='enter'&&guest)path.start(guest,false);
@@ -11233,6 +11264,7 @@ const T=M5;
 const {PI,TAU,clamp,mix,wrap,smooth,range}=M4;
 const {workView}=M40;
 const {displayView}=M88;
+const {faces}=M50;
 const {catSeat}=M49;
 const {followView}=M89;
 const clipRects=[
@@ -11278,7 +11310,19 @@ function cameraRig(R){
   const projected=new T.Vector3();
   let where='title',idle=true,from=null,end=null,cur=null,counterMode='arrival',displayId=null;
   let aquarium=false,film=false;
-  let watch=null,glance=0,turned=false;
+  let watch=null,glance=0,turned=false,cardTilt=0,wantTilt=0;
+  // The answer card and the phone's bottom inset can cover a shorter guest.
+  // Use the actual available space once per card, never a DOM read per frame.
+  function frameCard(bottom,style){
+    if(where!=='counter'||!end)return;
+    const eye=faces[style]?.standing??1.55;
+    const half=Math.tan(end.fov*PI/360);
+    const sight=Math.atan2(eye-end.p.y,end.p.z-.5);
+    const anchor=Math.max(.221,Math.min(.43,bottom/innerHeight-.145));
+    const tilt=sight-Math.atan((1-2*anchor)*half)-end.pitch;
+    wantTilt=clamp(tilt,-.21,0);
+    if(still)cardTilt=wantTilt;
+  }
   let elapsed=0,total=0,move=false,refocus=false,arc=null,activeProp=null,shown=null,blending=false,
     dragX=0,dragY=0,walkX=0,walkY=0,speed=0,walkT=0,still=false,zoom=.0;
   const keys=new Set();
@@ -11376,6 +11420,7 @@ function cameraRig(R){
     // A short pan between tools keeps the kitchen lighting and steam. A new
     // destination during a flight still needs the whole room until it lands.
     refocus=same&&(!move||refocus)&&['drink','food','noodle'].includes(name);
+    cardTilt=wantTilt=0;
     where=name;idle=where==='title';
     // Keep the last camera pose after departure without retaining any meshes.
     watch=opts.watch?.tracking||null;glance=0;turned=false;
@@ -11474,6 +11519,10 @@ function cameraRig(R){
     }
     const v={...cur,p:cur.p.clone()};
     if(!move&&(where==='lookout'||where==='table')){v.yaw+=dragX;v.pitch+=dragY}
+    if(where==='counter'&&(cardTilt||wantTilt)){
+      cardTilt=mix(cardTilt,wantTilt,still?1:1-Math.exp(-dt*12));
+      v.pitch+=cardTilt*(move?smooth(elapsed/total):1);
+    }
     if(!move&&where==='counter'&&turned){
       const turn=range(Math.abs(dragX),.17,1.6);
       v.yaw+=dragX;v.pitch=clamp(v.pitch+dragY,-1.263,1.086);
@@ -11532,7 +11581,7 @@ function cameraRig(R){
       scale:innerHeight/(2*Math.tan(camera.fov*PI/360)*Math.max(.06,camera.position.distanceTo(world)))};
   }
   function stop(){walkX=walkY=0;keys.clear()}
-  const api={go,drag,update,screen,keys,stop,enterWalk,
+  const api={go,drag,update,screen,keys,stop,enterWalk,frameCard,
     resize(){if(where==='walk'&&end)end.fov=camera.aspect<.9?74:63;begin(0)},
     furnish(ids){aquarium=ids.includes('koi')},
     setJoy(x,y){walkX=x;walkY=y},
@@ -11702,8 +11751,103 @@ function receiptActions(s){
 
 return {authorSlot,publicLink,about,shareGame,receiptActions};})();
 
-// game/ui/mobile.js
+// game/ui/voice-cache.js
 const M94=(()=>{
+const {icon}=M93;
+
+// Keep this feature optional. The standalone game already has every clip.
+// WebViews without a service worker continue using ordinary HTTPS audio.
+let state='',archive=null,test,percent=0;
+async function playable(){
+  if(window.AudioContext||window.webkitAudioContext)return true;
+  // Some embedded players bypass service workers and only accept live HTTP
+  // streams. Check an already-installed sample silently before offering storage.
+  const src=document.getElementById('voice-sample')?.dataset.src;
+  const sample=src&&await caches.match(src);
+  if(!sample||!window.Audio||!URL.createObjectURL)return false;
+  const url=URL.createObjectURL(await sample.blob());
+  try{
+    return await new Promise(resolve=>{
+      const el=new Audio(),timer=setTimeout(()=>finish(false),4500);
+      function finish(value){
+        clearTimeout(timer);el.onloadeddata=el.onerror=null;
+        el.removeAttribute('src');el.load();resolve(value);
+      }
+      el.onloadeddata=()=>finish(true);el.onerror=()=>finish(false);
+      el.preload='auto';el.src=url;el.load();
+    });
+  }finally{URL.revokeObjectURL(url)}
+}
+function message(){
+  const size=(Number(archive.dataset.bytes)/1000000).toFixed(1)+' MB';
+  const labels={
+    ready:'儲低全部配音 · '+size,
+    online:'呢個瀏覽器要連網先聽到配音',
+    saved:'已儲好全部配音，離線都聽到',
+    loading:percent?'儲緊配音 · '+percent+'%　可以繼續玩':'儲緊配音，仲可以繼續玩…',
+    failed:'未儲到，連網再試 · '+size
+  };
+  return icon(state==='saved'?'tick':state==='online'?'sound':'download',16)+'<span>'+labels[state]+'</span>';
+}
+function sync(){
+  const button=document.querySelector('[data-do="keep-voice"]');
+  if(!button)return;
+  button.hidden=!state;
+  button.disabled=['loading','saved','online'].includes(state);
+  button.dataset.state=state;
+  button.setAttribute('aria-live',state==='loading'?'off':'polite');
+  button.style.setProperty('--progress',percent+'%');
+  if(state)button.innerHTML=message();
+}
+function cacheOption(){
+  if(!archive)return '';
+  return '<button class="keep-voice" data-do="keep-voice" aria-live="'+(state==='loading'?'off':'polite')+'" style="--progress:'+percent+'%" data-state="'+state+'" '+
+    (!state?'hidden':['loading','saved','online'].includes(state)?'disabled':'')+'>'+(state?message():'')+'</button>';
+}
+function initVoices(){
+  archive=document.querySelector('meta[name="yau-sum-voices"]');
+  if(!archive)return;
+  async function check(){
+    try{
+      if(!navigator.serviceWorker?.controller||!window.caches)return;
+      test??=playable();
+      if(!await test){state='online';sync();return}
+      const hit=await caches.match(archive.content);
+      if(state!=='loading'){state=hit?'saved':'ready';sync()}
+    }catch{}
+  }
+  try{
+    navigator.serviceWorker?.addEventListener('controllerchange',check);
+    window.addEventListener('pageshow',check);
+    check();
+  }catch{}
+}
+async function keepVoices(){
+  if(!archive||!['ready','failed'].includes(state))return;
+  percent=0;state='loading';sync();
+  const url=new URL(archive.content,location.href).href;
+  function progress(e){
+    const data=e.data;
+    if(e.source!==navigator.serviceWorker?.controller||data?.voices!==url||
+       !Number.isInteger(data.percent)||data.percent<=percent||data.percent>=100)return;
+    percent=data.percent;sync();
+  }
+  navigator.serviceWorker?.addEventListener('message',progress);
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),120000);
+  try{
+    const response=await fetch(archive.content,{credentials:'omit',signal:controller.signal});
+    // The worker verifies and stores the archive before resolving the fetch.
+    if(!response.ok||!await caches.match(archive.content))throw Error('Voice storage unavailable');
+    state='saved';
+  }catch{state='failed'}
+  finally{navigator.serviceWorker?.removeEventListener('message',progress);clearTimeout(timer);sync()}
+}
+
+return {cacheOption,initVoices,keepVoices};})();
+
+// game/ui/mobile.js
+const M95=(()=>{
+const {initVoices}=M94;
 const {icon}=M93;
 // The standalone HTML and private Wi-Fi builds keep their title screen.
 // Only the published app has an install manifest and direct entry.
@@ -11731,6 +11875,7 @@ function cacheMessage(){
 }
 function initWebApp(){
   if(!webApp())return;
+  initVoices();
   window.addEventListener('beforeinstallprompt',event=>{
     event.preventDefault();pending=event;sync();
   });
@@ -11788,7 +11933,7 @@ function appSheet(card,action){
 return {webApp,initWebApp,addToHome,appRow,appSheet};})();
 
 // game/content/screening.js
-const M96=(()=>{
+const M97=(()=>{
 // Radio names and the last reel. Each shot can use an owned furnishing or a view.
 const stationsFM=['翡翠琴室','旺角夜車','海旁晚風'];
 const reel=[
@@ -11804,19 +11949,20 @@ const reel=[
 return {stationsFM,reel};})();
 
 // game/core/storage.js
-const M95=(()=>{
-const {stationsFM}=M96;
+const M96=(()=>{
+const {stationsFM}=M97;
 const {initialState,restore}=M63;
 // These two historical keys keep every pre-rename browser save in place.
 const saveKey='kam-yin.game.v1';
 const optsKey='kam-yin.options.v1';
-const defaults={station:0,music:true,sfx:true,ambience:true,talk:true,quiet:false,quality:'auto',motion:true,hints:true,voice:true,showHands:true,slow:false};
+const defaults={station:0,music:true,sfx:true,ambience:true,talk:true,quiet:false,quality:'auto',motion:true,hints:true,voice:true,voiceLevel:1,showHands:true,slow:false};
 function readPrefs(){
   const o={...defaults};
   try{
     const v=JSON.parse(localStorage.getItem(optsKey));
     if(v)for(const key of Object.keys(o)){
       if(key==='quality'){if(['auto','low','medium','high'].includes(v[key]))o[key]=v[key]}
+      else if(key==='voiceLevel'){if([0,1,2].includes(v[key]))o[key]=v[key]}
       else if(key==='station'){if(Number.isInteger(v.station)&&stationsFM[v.station])o.station=v.station}
       else if(typeof v[key]==='boolean')o[key]=v[key];
     }
@@ -11861,7 +12007,7 @@ async function importGame(file){
 return {saveKey,defaults,readPrefs,writePrefs,loadGame,saveGame,exportGame,importGame};})();
 
 // game/core/personal.js
-const M97=(()=>{
+const M98=(()=>{
 // A personal tea break is a temporary order. The shop state stays outside the draft.
 const {menu}=M16;
 
@@ -11917,7 +12063,7 @@ function makeBreak(d,source){
 return {moments,nextMoment,available,draftMenu,pickDish,pickTaste,makeBreak};})();
 
 // game/ui/reviews.js
-const M99=(()=>{
+const M100=(()=>{
 // Five outlined stars stay legible even if a system font has no star glyph.
 function scoreStrip(n){
   if(!n)return '';
@@ -11937,7 +12083,7 @@ function reputation(s){
 return {scoreStrip,reputation};})();
 
 // game/ui/title.js
-const M100=(()=>{
+const M101=(()=>{
 const {icon,shopLogo}=M93;
 const {shopName,shopShort,shopLettering}=M9;
 function round(action,ic,title,extra=''){
@@ -11969,11 +12115,11 @@ function titleScreen(s,exists,prefs){
 return {round,titleScreen};})();
 
 // game/ui/personal.js
-const M101=(()=>{
+const M102=(()=>{
 const {menu,tastes}=M16;
-const {moments,available}=M97;
+const {moments,available}=M98;
 const {icon}=M93;
-const {round}=M100;
+const {round}=M101;
 const {ticket}=M63;
 
 function section(d,kind){
@@ -12033,10 +12179,10 @@ function windowHud(ctx){
 return {personalMenu,personalTop,personalNav,windowHud};})();
 
 // game/ui/display.js
-const M102=(()=>{
+const M103=(()=>{
 const {icon}=M93;
-const {round}=M100;
-const {reel,stationsFM}=M96;
+const {round}=M101;
+const {reel,stationsFM}=M97;
 const {decor}=M36;
 function displayHud(ctx){
   const {s,display,prefs}=ctx;
@@ -12080,8 +12226,568 @@ function filmHud({shot,auto}){
 
 return {displayHud};})();
 
+// game/audio/phrasing.js
+const M106=(()=>{
+// One short envelope per decoded line. No microphone or per-frame analyser.
+// Use 25 ms windows to preserve the little pauses in Cantonese syllables.
+const hz=40;
+function mouthTrack(buffer){
+  if(!buffer.getChannelData||!buffer.sampleRate)return null;
+  const data=buffer.getChannelData(0),hop=Math.max(1,Math.round(buffer.sampleRate/hz));
+  const frame=new Float32Array(Math.ceil(data.length/hop)+1);
+  for(let i=0; i<data.length; i+=hop){
+    const end=Math.min(i+hop,data.length);
+    let energy=0;
+    for(let j=i;j<end;j+=3)energy+=data[j]*data[j];
+    const rms=Math.sqrt(energy/Math.ceil((end-i)/3));
+    frame[i/hop]=Math.min(1,Math.sqrt(Math.max(0,(rms-.009)/.235)));
+  }
+  return seconds=>{
+    const at=seconds*hz,i=Math.floor(at);
+    if(i<0||i>=frame.length-1)return 0;
+    const level=j=>(frame[j-1]||0)*.19+frame[j]*.64+(frame[j+1]||0)*.17;
+    return level(i)*(1-at+i)+level(i+1)*(at-i);
+  };
+}
+
+// Cache a bounded set of recently spoken mono clips. An AudioBufferSourceNode
+// is one-shot, its buffer and its envelope can be used again when replaying.
+function decodedClips(){
+  const clips=new Map();
+  let seconds=0;
+  function put(key,value){
+    clips.set(key,value);seconds+=value.buffer.duration;
+    while(seconds>12||clips.size>9){
+      const first=clips.keys().next().value;
+      seconds-=clips.get(first).buffer.duration;clips.delete(first);
+    }
+    return value;
+  }
+  return async (ctx,clip,load)=>{
+    const key=clip.pack+':'+clip.start,hit=clips.get(key);
+    if(hit){clips.delete(key);clips.set(key,hit);return hit}
+    const bytes=await load(clip);
+    // Safari versions with callback decoding and modern Promise APIs both
+    // detach their input. Keep the verified MP3 in the compressed cache.
+    const buffer=await new Promise((yes,no)=>{
+      const result=ctx.decodeAudioData(bytes.slice().buffer,yes,no);
+      if(result?.then)result.then(yes,no);
+    });
+    if(!Number.isFinite(buffer?.duration)||buffer.duration<=0)throw Error('Unreadable speech');
+    const decoded={buffer,mouth:mouthTrack(buffer)};
+    return clips.get(key)||put(key,decoded);
+  };
+}
+
+// Schedule on the hardware clock. A slow second file cannot hold up the
+// greeting. If it arrives late, keep the mouth closed in the intervening gap.
+function speechQueue(ctx,master,rate,output,done){
+  const volume=ctx.createGain(),rows=[];
+  volume.gain.value=output;
+  volume.connect(master);
+  const now=()=>ctx.currentTime||0;
+  let length=0;
+  function push(clip,index,last){
+    const start=Math.max(now()+.012,rows.at(-1)?.end||0);
+    const duration=clip.buffer.duration/rate;
+    const node=ctx.createBufferSource();
+    node.buffer=clip.buffer;node.playbackRate.value=rate;node.connect(volume);
+    const row={node,start,end:start+duration,index,mouth:clip.mouth,offset:length};
+    if(last)node.onended=done;
+    rows.push(row);node.start(start);length+=duration;
+    return length;
+  }
+  function sample(){
+    const t=now();
+    const row=rows.find(r=>r.start<=t&&r.end>t);
+    if(!row)return {index:-1,level:0,elapsed:length};
+    const seconds=t-row.start;
+    return {index:row.index,level:row.mouth?.(seconds*rate),elapsed:row.offset+seconds};
+  }
+  // If a later phrase goes missing, let the last scheduled syllable finish.
+  // Never leave a pending callback behind when the player has moved on.
+  function drain(fn){
+    const tail=rows.at(-1);
+    if(!tail||now()>=tail.end)fn();
+    else tail.node.onended=fn;
+  }
+  function stop(){
+    for(const {node} of rows){
+      node.onended=null;
+      try{node.stop()}catch{}
+      node.disconnect();
+    }
+    volume.disconnect();rows.length=0;
+  }
+  function level(value){
+    if(volume.gain.setTargetAtTime)volume.gain.setTargetAtTime(value,now(),.018);
+    else volume.gain.value=value;
+  }
+  return {push,stop,level,sample,drain};
+}
+
+return {mouthTrack,decodedClips,speechQueue};})();
+
+// game/content/guest-cues.js
+const M107=(()=>{
+// Generated by tools/guest-pack.py. Pack name and byte ranges of standalone MP3 clips.
+const guestCues={
+  "早晨呀！熱奶茶少奶，唔該。":["sample",0,14237],
+  "北河街有落，唔該！":["order",0,13192,0,12669],
+  "司機，前面有落！":["order",13192,10579,12669,10188],
+  "早晨！":["order",23771,3265,22857,3265],
+  "收工喇！":["order",27036,4833,26122,4571],
+  "今日都係照舊呀，唔該！":["order",31869,11755,30693,11494],
+  "外賣呀。":["order",43624,3918,42187,3788],
+  "拎走吖。":["order",47542,3788,45975,3657],
+  "幫我包起吖。":["order",51330,5224,49632,5094],
+  "唔該，外賣。":["order",56554,7053,54726,6922],
+  "堂食呀。":["order",63607,4441,61648,4310],
+  "我喺度慢慢嘆吖。":["order",68048,6139,65958,6008],
+  "我坐入面呀。":["order",74187,5094,71966,4963],
+  "熱奶茶少奶，唔該。":["order",79281,9273,76929,8882],
+  "畀杯飛砂走奶我吖。":["order",88554,10449,85811,10057],
+  "熱檸茶走甜，唔該！":["order",99003,10841,95868,10449],
+  "一杯凍檸茶，少甜少冰呀。":["order",109844,12147,106317,11624],
+  "我要奶茶茶濃啲，配個菠蘿油。":["order",121991,14890,117941,14367],
+  "太陽蛋多士，唔該！":["order",136881,12147,132308,11755],
+  "唔該熱鴛鴦一杯。":["order",149028,8751,144063,8490],
+  "奶醬多，烘香啲呀。":["order",157779,11624,152553,11233],
+  "要份太陽蛋多士，凍檸茶少甜。":["order",169403,14890,163786,14367],
+  "凍奶茶走冰，加個菠蘿油。":["order",184293,10841,178153,10449],
+  "飛砂走奶，牛油多士烘燶少少。":["order",195134,13453,188602,12930],
+  "一份奶油多，唔該。":["order",208587,12539,201532,12016],
+  "一杯熱奶茶，跟個菠蘿油。":["order",221126,13061,213548,12539],
+  "畀份奶醬多我呀。":["order",234187,8228,226087,7967],
+  "凍鴛鴦少甜，唔該！":["order",242415,10318,234054,9926],
+  "熱咖啡少奶，唔該。":["order",252733,11494,243980,11102],
+  "唔該凍檸茶少冰。":["order",264227,9535,255082,9273],
+  "沙嗲牛肉麵，硬身啲吖。":["order",273762,12669,264355,12147],
+  "餐蛋麵少湯，唔該晒。":["order",286431,10710,276502,10318],
+  "火腿通粉，煮腍啲走青。":["order",297141,11102,286820,10710],
+  "沙嗲牛肉麵，跟杯凍奶茶少冰。":["order",308243,15543,297530,15020],
+  "咁早就抹到張枱識照鏡。":["chan",0,15151],
+  "張馬經摺好擺喺度，留畀人睇。":["chan",15151,14106],
+  "出面落到成條街都係水呀！":["order",323786,13584,312550,13061],
+  "借個位擺遮吖。":["order",337370,8359,325611,8098],
+  "好彩行得快，差啲濕晒。":["order",345729,10449,333709,10057],
+  "又落過喇，等我抹吓對鞋先。":["order",356178,14237,343766,13714],
+  "我帶咗份報紙，坐窗邊慢慢睇。":["chan",29257,17502],
+  "電車行完一圈，又係時候嚟呢度坐吓。":["chan",46759,13845],
+  "我未開口，你隻杯已經暖好喇。":["chan",60604,12669],
+  "留返張馬經畀我，下晝我帶個孫嚟。":["chan",73273,15673],
+  "拎返屋企，陪個孫一齊睇報紙。":["chan",88946,13845],
+  "隔籬檔幫我睇住啲花，快脆食啲嘢先。":["yan",0,16196],
+  "行過聞到陣牛油香，頂唔順喇。":["yan",16196,16457],
+  "今日啲薑花好靚，走嗰陣送兩枝畀你。":["yan",32653,15412],
+  "一陣又要去花墟攞貨喇。":["yan",48065,18286],
+  "知你唔鍾意太香，今日留咗支桔梗畀你。":["yan",66351,17894],
+  "聽朝開閘，門柄上面個花圈係我紮㗎。":["yan",84245,18808],
+  "阿媽睇住花檔，等我返去替佢吖。":["yan",103053,13975],
+  "頭先兜咗三個圈先有位泊。":["wing",0,12800],
+  "出面條街塞到郁都唔郁。":["wing",12800,14498],
+  "啱啱泊到個位，趁有時間坐陣先。":["wing",27298,13453],
+  "陣間交更，我叫拍檔都過嚟幫襯。":["wing",40751,14628],
+  "收咗旗，一路諗住你個奶醬多。":["wing",55379,17371],
+  "新拍檔問邊度有好嘢食，我直頭車咗佢嚟。":["wing",72750,16588],
+  "架的士泊咗喺街口，唔該晒！":["wing",89338,12408],
+  "等我放低部相機先。":["yu",0,9926],
+  "門口盞燈影相好靚喎。":["yu",9926,10579],
+  "啱啱喺北河街影咗卷相，等我沖出嚟畀你睇。":["yu",20505,19069],
+  "呢個位影出去，啲光靚到呢！":["yu",39574,11886],
+  "借張單畀我打吓白平衡，唔該晒。":["yu",51460,14498],
+  "你話張相唔好影你，結果隻手入咗鏡，靚到呢！":["yu",65958,18155],
+  "等我返黑房沖埋筒菲林先。":["yu",84113,13192],
+  "嗱，幫你改好件衫喇。":["ho",0,10841],
+  "你個衫袋穿咗個窿喎。":["ho",10841,14628],
+  "樓上部衣車又卡線，我落嚟唞吓先。":["ho",25469,15804],
+  "等陣要返上去改褲腳喇。":["ho",41273,13714],
+  "你件圍裙甩咗粒鈕，食完我幫你釘返。":["ho",54987,14628],
+  "今日我放自己半日假，同你阿爺飲杯茶先。":["ho",69615,16196],
+  "樓上有客嚟試衫，我行先喇。":["ho",85811,13453],
+  "閘都未拉晒就聞到陣香味。":["kei",0,14759],
+  "守住個檔，家陣先行得開。":["kei",14759,13061],
+  "聽日拎兩粒螺絲過嚟，幫你收緊張凳。":["kei",27820,18677],
+  "我喺對面睇住檔，得閒過嚟傾吓偈。":["kei",46497,15804],
+  "啲散紙唔使找住，等我搵吓有冇銀仔。":["kei",62301,14759],
+  "有人成日問我食乜好，我話行過兩間舖就知。":["kei",77060,22726],
+  "隔籬舖開緊工，我拎返去先喇。":["kei",99786,15673],
+  "啱啱過咗兩班車，總算有得唞。":["lok",0,16457],
+  "今日揸足兩轉先有得食。":["lok",16457,10971],
+  "揸咗成朝車，到我搭吓人哋架車返屋企喇。":["lok",27428,20637],
+  "今日長沙灣道好順，一路綠燈過嚟。":["lok",48065,15151],
+  "今朝開車見到你喺度揮手呀！":["lok",63216,12930],
+  "以後我收車就過嚟報到，唔使留位，我等得。":["lok",76146,17633],
+  "下一轉要過海，啱啱趕得切！":["lok",93779,10449],
+  "今朝街市逼到水洩不通呀！":["lin",0,13061],
+  "今日啲菜心靚到識發光。":["lin",13061,13453],
+  "今日啲菜心好嫩，收檔留兩扎畀你吖。":["lin",26514,13845],
+  "仔仔識得幫手磅菜喇，我終於有得坐低。":["lin",40359,19592],
+  "啲芥蘭今朝啱啱到，留咗扎靚嘅畀你。":["lin",59951,16065],
+  "我個仔話認得你陣奶茶味，隔兩檔就聞到。":["lin",76016,21682],
+  "菜檔得個仔一個，返去幫手先。":["lin",97698,13453],
+  "啱啱交更，個人仲未醒晒。":["ching",0,12539],
+  "今日成更都未坐過。":["ching",12539,11624],
+  "醫院嗰部汽水機又壞咗，嚟呢度飲返杯先。":["ching",24163,15804],
+  "我較低咗電話聲，等我靜靜哋坐陣吖。":["ching",39967,15020],
+  "忙起上嚟唔記得飲水，唔該畀杯暖水我吖。":["ching",54987,14628],
+  "夜更幾攰都好，見到你哋開咗閘就安心。":["ching",69615,19461],
+  "交完更喇，拎返屋企慢慢嘆。":["ching",89076,11886],
+  "等我抖啖氣先，啱啱上完六樓。":["kit",0,16588],
+  "今日啲單密到呢，勁 chur。":["kit",16588,12277],
+  "啱啱行完七層樓梯，對腳軟晒。":["kit",28865,15282],
+  "下晝嗰轉要送去黃金，我有時間慢慢食。":["kit",44147,16588],
+  "送咗成朝外賣，終於輪到我開餐。":["kit",60735,15020],
+  "呢頭我熟過導航，見到友心就知就嚟到。":["kit",75755,14367],
+  "送埋呢轉去黃金就有得抖喇！":["kit",90122,13453],
+  "我帶咗份報紙，睇唔睇呀？":["mui",0,10057],
+  "你哋仲有冇人睇波版呀？":["mui",10057,15543],
+  "留咗份馬經畀陳伯，一陣叫佢過嚟攞。":["mui",25600,16065],
+  "阿欣今日喺花檔走唔開，食完帶個包畀佢。":["mui",41665,15804],
+  "連載大結局喇，我摺定嗰版畀你。":["mui",57469,15673],
+  "你婆婆以前都係睇完副刊先睇頭版㗎。":["mui",73142,18547],
+  "我返報紙檔喇，留份晚報畀你吖。":["mui",91689,12930],
+  "借你塊玻璃照吓啲字直唔直。":["fai",0,14237],
+  "今日唔寫字，過嚟扮吓熟客。":["fai",14237,11886],
+  "我喺窗邊度緊個字，下次畫張餐牌畀你。":["fai",26123,17633],
+  "上次借咗你支鉛筆，今次記得帶返喇。":["fai",43756,13845],
+  "油漆未乾，等我喺度偷吓閒先。":["fai",57601,16718],
+  "招牌對咗咁多年，合埋眼都寫得返個「心」字。":["fai",74319,16588],
+  "等招牌啲油乾嗰陣，可以慢慢嘆喇。":["fai",90907,13192],
+  "份功課終於交咗，鬆晒。":["lam",0,14628],
+  "啱啱交完功課，個人放空晒。":["lam",14628,15151],
+  "我借個卡位畫兩筆，好快就走㗎。":["lam",29779,12930],
+  "呢張枱啲雲石紋，好似一幅香港地圖呀。":["lam",42709,15282],
+  "呢個位影相真係世一，光又靚。":["lam",57991,14498],
+  "話就話落嚟 hea 一陣，坐低又畫咗半本簿。":["lam",72489,19330],
+  "我返去趕埋張圖，聽日再嚟坐。":["lam",91819,15804],
+  "麻煩你呀，我洗乾淨手先。":["sing",0,13061],
+  "張餐牌啲字夠大，啱我睇。":["sing",13061,18155],
+  "我有盒舊鉛字，啱啱好砌到你哋個舖名。":["sing",31216,17633],
+  "隔籬間印刷舖開咗機，聽唔聽到咔嚓咔嚓聲？":["sing",48849,23510],
+  "依家人人用電話，我都係鍾意揸住張單。":["sing",72359,15151],
+  "你張餐牌最後嗰粒「茶」字，係我後生嗰陣執嘅。":["sing",87510,24163],
+  "印刷舖開緊機，行先一步喇。":["sing",111673,15412],
+  "啱啱執好個檔，餓到個胃打鼓。":["fat",0,16326],
+  "你出面隻貓又跟住我喇。":["fat",16326,12669],
+  "嗰條黃花魚留咗畀你，今晚清蒸啱晒。":["fat",28995,15935],
+  "換咗對乾鞋先敢入嚟，費事整濕你個地。":["fat",44930,21420],
+  "下晝返批靚魚，你過嚟望望吖。":["fat",66350,13453],
+  "習慣咗你呢度杯茶，去第二度硬係爭咁啲。":["fat",79803,19592],
+  "我返魚檔先，聽朝留條靚魚畀你。":["fat",99395,19722],
+  "開嗓之前過嚟醫吓肚先。":["fung",0,13714],
+  "陣間要開聲，唔講咁多住。":["fung",13714,12016],
+  "今日教咗成班街坊唱子喉，等我抖抖把聲先。":["fung",25730,19330],
+  "你哋撳鐘嗰聲好清脆，有啲似我哋塊叮叮呀。":["fung",45060,17763],
+  "隔籬枱啲杯碟聲，啱晒我今日教嗰段板。":["fung",62823,15412],
+  "幾時聽我唱返段？第一行留咗個位畀你喇。":["fung",78235,16718],
+  "班學生等緊我開腔，唔該晒！":["fung",94953,16196],
+  "睇戲前搵啲嘢食先。":["sze",0,13845],
+  "啱啱散場，個個都仲講緊個結局。":["sze",13845,14367],
+  "帶咗成晚位，今日到你帶我喇。":["sze",28212,13061],
+  "戲飛撕走一半，淨低嗰半我由細儲到大。":["sze",41273,20767],
+  "開場前嗰幾秒，成間戲院靜晒，我最鍾意。":["sze",62040,24555],
+  "我唔劇透，淨係提你記住睇埋片尾。":["sze",86595,13192],
+  "而家我撕親飛都會諗起友心嗰晚。":["sze",99787,16718],
+  "下一場就開，拎返去同同事分吖。":["sze",116505,14106],
+  "我拍乾淨啲木糠先入嚟。":["yung",0,11102],
+  "張枱唔使再攝紙仔喇。":["yung",11102,12800],
+  "張櫈郁兩郁？等我食完幫你上返實。":["yung",23902,14628],
+  "今日開倉，搵返把老豆用過嘅木刨。":["yung",38530,14890],
+  "啲木都有紋路，順住佢嚟就得。":["yung",53420,12016],
+  "啲櫈好坐吖嘛？邊張唔妥同我講。":["yung",65436,15412],
+  "你張櫈瞓喺倉度咁多年，依家日日有人坐。":["yung",80848,18286],
+  "我返大南街，啲木啱啱送到。":["yung",99134,17763],
+  "啱啱帶完隊，熱到成身水。":["sam",0,15282],
+  "頭先班細路追住我跑，攰到呢。":["sam",15282,14890],
+  "班細路今日第一次自己劃好個場。":["sam",30172,17633],
+  "收操喇，個波仲喺我個袋度。":["sam",47805,14628],
+  "屋企煲茶落薑，喺你度我就飲檸茶。":["sam",62433,18155],
+  "班細路話下次贏波要嚟你度慶功。":["sam",80588,18024],
+  "你仲記得我杯嘢走冰，抵我行遠兩個街口。":["sam",98612,19461],
+  "帶返去球場，趁班細路熱身嗰陣食。":["sam",118073,17241],
+  "蒸完最後一籠，對手仲熱辣辣。":["fong",0,12016],
+  "難得行得開，過嚟探吓你。":["fong",12016,11886],
+  "執完尾籠蝦餃，終於輪到我坐低。":["fong",23902,16718],
+  "今晚教孫女包叉燒包，佢話想整貓耳仔。":["fong",40620,16588],
+  "細個跟阿媽飲茶，張點心紙我負責揸。":["fong",57208,13584],
+  "你阿爺仲有冇偷食馬拉糕呀？":["fong",70792,14498],
+  "你一揭個蓋，我已經知今日啲火候啱晒。":["fong",85290,17371],
+  "拎返去畀個孫試吓你嘅手勢。":["fong",102661,16196],
+  "今朝醒早咗，估唔到早過個鬧鐘。":["long",0,17894],
+  "嚟到你度，我隻錶都行慢啲。":["long",17894,9143],
+  "有冇聽到？你個掛鐘同師傅嗰個一樣聲。":["long",27037,17894],
+  "放大鏡戴成日，擰甩先見到你個招牌。":["long",44931,15673],
+  "朝早較好晒啲鐘，我自己就差啲遲到。":["long",60604,18416],
+  "你呢度個鐘快咗兩分鐘，係咪驚我遲到呀？":["long",79020,16718],
+  "師傅話我終於出師，我諗住第一個話你知。":["long",95738,20506],
+  "今日得師傅睇舖，我返去換更先。":["long",116244,18677],
+  "行過聽到首歌，我識唱喎。":["mei",0,12930],
+  "頭先執碟，執到忘晒形。":["mei",12930,10579],
+  "頭先有人哼咗三粒音，我竟然搵得返隻碟。":["mei",23509,15804],
+  "今日開舖第一隻，播返細個聽嗰張。":["mei",39313,16979],
+  "落雨嗰陣聽黑膠，分唔到邊啲係沙沙聲。":["mei",56292,15151],
+  "陣間上嚟聽歌呀，新到嗰隻好啱你。":["mei",71443,15804],
+  "樓上長期留咗對耳筒畀你，收舖就上嚟啦。":["mei",87247,18808],
+  "拎返樓上，開住唱機慢慢嘆。":["mei",106055,12930],
+  "我拎走喇，唔該晒。":["review",0,9926,0,9535],
+  "帶返去慢慢嘆，唔該！":["review",9926,13061,9535,12539],
+  "啱啱好，趕得切架車。":["review",22987,12930,22074,12408],
+  "嘩，個蛋黃仲好靚！等我返去影張相先。":["review",35917,20637,34482,19853],
+  "下次加多啲奶吖。":["review",56554,9926,54335,9535],
+  "奶同茶啱啱好呀！":["review",66480,8882,63870,8490],
+  "下次少返啲奶吖。":["review",75362,9404,72360,9143],
+  "今次奶量啱喇，你記得喎！":["review",84766,9535,81503,9143],
+  "上次奶少咗呀。":["review",94301,10710,90646,10449],
+  "上次奶多咗呀。":["review",105011,11624,101095,11233],
+  "淡奶落得咁少，澀到飲唔到喎。":["review",116635,13845,112328,13322],
+  "成杯都係奶味，下次少返啲奶吖。":["review",130480,15282,125650,14759],
+  "我叫少奶喎，成杯都係奶味。下次少返啲奶吖。":["review",145762,19330,140409,18547],
+  "咖啡味可以重啲。":["review",165092,13714,158956,13192],
+  "咖啡夠香喎！":["review",178806,10971,172148,10579],
+  "咖啡味重咗少少。":["review",189777,9926,182727,9535],
+  "今次杯啡啱晒，你記得喎！":["review",199703,14106,192262,13584],
+  "上次啡太淡呀。":["review",213809,12147,205846,11755],
+  "上次啡太濃呀。":["review",225956,9404,217601,9143],
+  "淡到似水，聞唔到咖啡香㗎。":["review",235360,21551,226744,20637],
+  "杯啡濃到苦晒，一啖都醒神喇。":["review",256911,12669,247381,12277],
+  "茶底再濃啲就正喇。":["review",269580,11624,259658,11102],
+  "茶味好香！":["review",281204,7184,270760,7053],
+  "茶味重咗少少喎。":["review",288388,16065,277813,15412],
+  "今次茶味啱啱好，多謝晒！":["review",304453,12930,293225,12539],
+  "上次茶太淡呀。":["review",317383,12016,305764,11494],
+  "上次茶太濃呀。":["review",329399,9404,317258,9012],
+  "杯茶咁淡，似飲緊熱水咁。":["review",338803,10971,326270,10579],
+  "茶味太澀喇，飲完成個口都乾晒。":["review",349774,16196,336849,15543],
+  "再甜少少就好喇。":["review",365970,12930,352392,12408],
+  "甜度啱晒我！":["review",378900,9665,364800,9404],
+  "下次落少啲糖水吖。":["review",388565,9926,374204,9535],
+  "今次啱甜喇，你記得喎！":["review",398491,11755,383739,11363],
+  "上次唔夠甜呀。":["review",410246,9926,395102,9535],
+  "上次甜得滯呀。":["review",420172,9273,404637,8882],
+  "飲落淨係得茶澀味，落漏糖水呀？":["review",429445,12669,413519,12147],
+  "甜到漏呀！飲兩啖就要搵水漱口。":["review",442114,15673,425666,15020],
+  "我叫少甜㗎，呢杯甜到黐住個口呀！":["review",457787,14106,440686,13584],
+  "再烘耐少少就正喇。":["review",471893,12408,454270,12016],
+  "塊多士夠脆！":["review",484301,4963,466286,4833],
+  "烘得深色咗少少。":["review",489264,8751,471119,8490],
+  "今次烘得啱啱好，多謝晒！":["review",498015,13061,479609,12539],
+  "上次未夠脆呀。":["review",511076,10841,492148,10449],
+  "上次烘燶咗呀。":["review",521917,9012,502597,8751],
+  "塊包仲係腍嘅，係咪未烘過呀？":["review",530929,14106,511348,13584],
+  "一咬成口燶味，塊多士烘過龍喇。":["review",545035,16979,524932,16326],
+  "我話燶少少啫，依家燶到苦晒喇。":["review",562014,15151,541258,14628],
+  "隻蛋再煎耐啲吖。":["review",577165,9143,555886,8882],
+  "隻蛋煎得靚！":["review",586308,7967,564768,7706],
+  "我想個蛋黃流心啲。":["review",594275,11886,572474,11494],
+  "今次個蛋黃啱晒，你記得喎！":["review",606161,14890,583968,14237],
+  "上次隻蛋太生呀。":["review",621051,10971,598205,10579],
+  "上次隻蛋太老呀。":["review",632022,11624,608784,11233],
+  "隻蛋啲蛋白仲係透明嘅，點食呀？":["review",643646,16457,620017,15804],
+  "隻蛋煎到硬晒，篤極都冇蛋黃流出嚟。":["review",660103,18155,635821,17371],
+  "再煮耐少少會啱我多啲。":["review",678258,12930,653192,12539],
+  "個口感啱啱好！":["review",691188,9796,665731,9535],
+  "下次早少少撈起吖。":["review",700984,9273,675266,8882],
+  "今次個口感啱晒，你記得喎！":["review",710257,14237,684148,13714],
+  "上次太硬身呀。":["review",724494,9273,697862,9012],
+  "上次太腍呀。":["review",733767,5877,706874,5616],
+  "咬落仲係硬芯，咁快就撈起？":["review",739644,13584,712490,13061],
+  "我想食腍啲，仲咁硬，咬唔開呀。":["review",753228,15412,725551,14890],
+  "煮到一夾就斷，腍得滯喇。":["review",768640,12539,740441,12147],
+  "我想食硬身麵呀，呢碗腍到一夾就斷。":["review",781179,13322,752588,12930],
+  "下次畀多啲湯我吖。":["review",794501,12669,765518,12147],
+  "啖湯好鮮甜！":["review",807170,4702,777665,4702],
+  "下次少返啲湯就啱喇。":["review",811872,11494,782367,10971],
+  "今次啲湯啱啱好，多謝晒！":["review",823366,11102,793338,10710],
+  "上次湯少咗呀。":["review",834468,9143,804048,8751],
+  "上次湯多咗呀。":["review",843611,12277,812799,11755],
+  "得個碗底有湯，唔該畀多啲湯我吖。":["review",855888,15673,824554,15151],
+  "啲湯滿到瀉出嚟，啲餸游晒水喇。":["review",871561,14759,839705,14106],
+  "我叫少湯㗎，咁滿點拎返埋位呀？":["review",886320,15282,853811,14628],
+  "早晨呀！你阿爺話今日到你睇舖。試杯熱奶茶先，少奶吖，唔該。":["chan",102791,24686],
+  "嗯，茶夠香。聽朝幫我留埋個菠蘿油，我坐窗邊等。":["chan",127477,19200],
+  "聽朝幫我留埋個菠蘿油，我坐窗邊等。":["chan",146677,14498],
+  "啱啱收完花，熱到成身汗。凍檸茶少甜少冰，唔該晒！":["yan",117028,21551],
+  "夠晒凍！我擺低咗枝花畀你，祝你開張大吉。":["yan",138579,15282],
+  "三點三喇喎！畀個菠蘿油我。記住熱辣辣，夾塊凍牛油呀。":["wing",101746,20506],
+  "嘩，塊牛油啱啱溶，正呀！我同班行家講聲，友心開返喇。":["wing",122252,20245],
+  "預咗我個菠蘿油未呀？熱奶茶少奶都要呀。":["chan",161175,16065],
+  "阿爺以前留低把遮喺度。你睇吓門口，柄上面刻住個心形茶杯嘜頭。":["chan",177240,31477],
+  "熱檸茶走甜，牛油多士烘燶少少，唔該。":["ho",99264,15543],
+  "落親雨，成間舖就係陣麵包香。你阿爺塊舊門簾我攞返去補吓。":["ho",114807,25077],
+  "啱啱沖好筒菲林，飲杯凍奶茶先，少冰呀。":["yu",97305,21159],
+  "我影到隻貓瞓咗喺門口。下次曬多張畀你吖！":["yu",118464,18808],
+  "啱啱交更。熱鴛鴦搭個奶醬多，食完返屋企瞓覺。":["wing",142497,19200],
+  "夜晚條街靜到聽到部雪櫃響，朝早就係你哋開閘嘅聲。":["wing",161697,22857],
+  "早晨！今日照舊呀，唔該。":["chan",208717,9665],
+  "記性幾好喎！我帶咗份報紙嚟，一齊睇吓。":["chan",218382,16457],
+  "飛砂走奶，搭個菠蘿油。飲完要返去整把風扇。":["kei",115459,17241],
+  "呢隻杯真係耐用，跌過幾次都冇崩口。":["kei",132700,15020],
+  "凍奶茶少冰，再加一份太陽蛋多士，唔該。":["yu",137272,18416],
+  "個蛋黃好靚呀！等我影張相先。":["yu",155688,13714],
+  "等我影張相先。":["yu",169402,13453],
+  "凍檸茶少甜少冰，今日加塊奶油多。":["yan",153861,14237],
+  "花墟今日啲薑花好靚，送兩枝畀你擺喺窗邊。":["yan",168098,18286],
+  "照舊啦，食飽仲要幫個客改條裙。":["ho",139884,15020],
+  "你睇，塊門簾穿窿嗰度我繡返個紅心上去。":["ho",154904,17110],
+  "杯熱咖啡，少奶。今日我幫你換風扇粒螺絲。":["kei",147720,21682],
+  "得喇，聽吓把風扇，冇再咯咯聲。":["kei",169402,12930],
+  "照舊，唔該！梗係記得我唔要咁甜啦。":["yan",186384,14890],
+  "陳伯今日陪個孫去學游水，叫我話你知聽朝見。":["yan",201274,19330],
+  "嚟杯凍鴛鴦少甜，仲有份奶醬多。你睇我帶咗咩嚟？":["yu",182855,20506],
+  "呢張係重開嗰朝影嘅，玻璃倒影入面仲見到你阿爺笑緊。":["yu",203361,23118],
+  "照舊呀！昨日個孫終於敢放手游喇。":["chan",234839,15020],
+  "個孫問我點解成日嚟。我話，呢度有人知我杯茶落幾多奶。":["chan",249859,23379],
+  "熱奶茶，茶濃啲。再嚟份太陽蛋多士呀。":["wing",184554,16065],
+  "嘩，出面落狗屎，借把遮先！夜晚交更拎返過嚟。":["wing",200619,17371],
+  "熱檸茶走甜，今日淨係要杯嘢得喇。":["ho",172014,14237],
+  "見到阿榮攞住你哋把遮，遠一遠都認得。":["ho",186251,17110],
+  "老規矩，照舊呀！":["kei",182332,6792],
+  "招牌仲襟用過我。今晚開燈，成條街都會見到個心。":["kei",189124,23641],
+  "照舊，唔該！個太陽蛋整靚啲呀。":["yu",226479,13322],
+  "大家約好咗收舖前嚟影張大合照。":["yu",239801,13845],
+  "照舊。食完等埋你阿爺嚟影相，一個都唔少得。":["chan",273238,20637],
+  "你阿爺話杯茶交畀你，佢終於可以同我坐低慢慢嘆喇。":["chan",293875,23249],
+  "聞到陣沙嗲味，泊埋架車就衝咗入嚟。沙嗲牛肉麵，麵硬啲呀！":["wing",217990,23510],
+  "以前揸通宵，一到六點九就掛住你阿爺呢味。":["wing",241500,17763],
+  "餐蛋麵，唔該！個蛋黃留返俾我篤穿佢。":["yu",253646,18939],
+  "影低先！呢隻花碗同我細個張相入面嗰隻一樣。":["yu",272585,25339],
+  "一碗火腿通粉，煮腍啲，走青。我啱啱送完個孫返學。":["ho",203361,19200],
+  "細個阿媽一人叫一碗，會將佢嗰份火腿夾晒畀我。":["ho",222561,17633],
+  "今朝轉吓口味，火腿通粉，少湯。杯奶茶都係少奶。":["chan",317124,21159],
+  "嗱，食到碗底先見到個心。你阿爺以前成日用呢招哄個孫食晒。":["chan",338283,28473],
+  "畀碗沙嗲牛肉麵我，走青呀。凍檸茶少甜，唔該。":["yan",220604,21420],
+  "以前我阿媽賣報紙，就喺嗰邊張枱食早餐。小魚張相影到佢呀！":["yan",242024,27428],
+  "部麵爐好唔好用？畀個餐蛋麵我試吓，少湯。":["kei",212765,20114],
+  "個篩柄有兩個窿，係我老竇幫你阿爺換過兩次鉚釘。":["kei",232879,24424],
+  "餐蛋麵，麵腍啲，走青。熱檸茶走甜吖。":["ho",240194,14628],
+  "相入面嗰個紮孖辮嘅咪係我囉！隔籬嗰個着碎花衫嘅係你婆婆。":["ho",254822,30041],
+  "照舊喇，今日我同何太搭張枱。":["wing",259263,17763],
+  "原來未揸的士嗰陣，已經喺度食緊早餐。":["wing",277026,16849],
+  "杯凍奶茶少冰，加碗沙嗲牛肉麵，唔該。":["yu",297924,18024],
+  "送本相簿畀你。尾頁留空咗，等你貼埋今日嗰張。":["yu",315948,16588],
+  "一杯凍奶茶，少冰吖。咦，呢個係八毫米菲林罐喎！":["yu",332536,17371],
+  "等我問吓戲院個朋友，佢屋企好似仲有部機。":["yu",349907,29388],
+  "熱咖啡少奶，加份奶醬多。個罐畀我睇一眼。":["sing",127085,16326],
+  "呢行字係你婆婆寫㗎，佢以前成日過嚟借我支紅筆。":["sing",143411,18808],
+  "我係小魚個朋友阿詩。凍鴛鴦少甜，奶油多，唔該。":["sze",130611,20506],
+  "齒孔爛咗兩格，駁得返。你搵定幅白牆啦。":["sze",151117,14890],
+  "熱奶茶濃啲，火腿通粉腍啲。我整櫈嗰陣識你阿爺㗎。":["yung",116897,22335],
+  "反轉張櫈睇吓，「勇」同「心」兩個字都仲喺度。":["yung",139232,15935],
+  "照舊呀。幅牆有花紋，點放戲呀？":["ho",284863,11494],
+  "等我搵幅白布，四隻角車條繩畀你綁。":["ho",296357,15804],
+  "齋啡一杯，個菠蘿油幫我夾厚啲。":["kei",257303,20245],
+  "我舖頭有四隻夾，唔使釘穿你阿爺幅牆。":["kei",277548,18677],
+  "凍奶茶少冰少甜，再加奶油多呀。":["lam",107623,15412],
+  "你哋套戲叫咩名？等我畫張海報。":["lam",123035,16065],
+  "叫我阿森就得。凍檸茶走冰，沙嗲牛肉麵硬啲，唔該。":["sam",135314,25992],
+  "綁塊布易啫，平時我哋張練波網都係咁拉㗎。":["sam",161306,19461],
+  "一杯齋啡。張海報留行位畀我吖。":["fai",104099,12147],
+  "片名寫「北河街，早晨」。最底加多四隻字，街坊免費。":["fai",116246,24033],
+  "凍檸茶少冰，份多士加隻太陽蛋。嗰個係咪芳姨？":["fat",119117,17763],
+  "我細個跟阿媽上酒樓，佢會收埋最後一籠馬拉糕畀我。":["fat",136880,22726],
+  "熱檸茶少甜，太陽蛋多士。你阿爺成日嚟我度偷師。":["fong",118857,21159],
+  "試吓嚿馬拉糕。開張嗰朝，你婆婆就係捧住成籠嚟。":["fong",140016,21159],
+  "我又嚟喇，照舊吖。菲林駁好咗。":["sze",166007,11624],
+  "見到個蒸籠呀！不過部機行得太快，個個行路都似跑步。":["sze",177631,20898],
+  "齋啡，餐蛋麵少湯。師傅叫我過嚟幫手睇吓部機。":["long",134921,23902],
+  "條皮帶鬆晒。今晚我去鴨寮街搵條啱嘅。":["long",158823,16457],
+  "等陣要送件，凍鴛鴦少冰，加個菠蘿油。":["kit",103575,14106],
+  "咪使搵喇！我啱啱送咗盒皮帶去街尾間電器舖。":["kit",117681,22465],
+  "照舊啦。部機擺邊好？":["yung",155167,9665],
+  "鋸塊斜木墊高兩分，啱啱好射正幅布。":["yung",164832,17894],
+  "熱鴛鴦，太陽蛋多士。畫面嗰架係我師傅揸過嘅巴士！":["lok",104228,22073],
+  "舊車閂門會嘆一啖氣，等我學畀你聽。":["lok",126301,16588],
+  "熱咖啡同牛油多士，烘燶少少。我喺樓上賣唱片。":["mei",118985,19722],
+  "我有張舊碟，頭幾秒有街市聲。我攞部唱機落嚟試吓。":["mei",138707,20506],
+  "熱檸茶走甜，一個菠蘿油。做咩個個咁靜呀？":["fung",111149,15935],
+  "不如一路播一路講？套戲入面啲人，呢度個個都識。":["fung",127084,18155],
+  "凍檸茶少甜，奶醬多。錄好未？我淨係嗌一次㗎。":["lin",111151,18416],
+  "菜心靚呀，兩斤平啲呀！你睇，出面真係有人想買。":["lin",129567,20898],
+  "照舊，唔該。我想錄埋你沖茶。":["mei",159213,12539],
+  "茶撞落個壺嗰陣，好似落咗兩秒大雨咁。":["mei",171752,16457],
+  "杯鴛鴦跟份奶醬多。等我扮收音機報路。":["wing",293875,18808],
+  "沿住欽州街慢駛，因為有位司機落咗車食多士！":["wing",312683,22335],
+  "照舊。字粒排好晒，爭個座位號碼。":["sing",162219,14237],
+  "卡位梗係寫「卡」啦，摺櫈就寫「加」。":["sing",176456,13322],
+  "淨係凍鴛鴦少甜就得。張飛我想親手撕。":["sze",198529,17241],
+  "多印一張呀，第一行正中，我想留畀一個人。":["sze",215770,16196],
+  "照舊吖，今日練完波成隊話要嚟。":["sam",180767,13192],
+  "我叫佢哋自己帶櫈仔，最矮嗰幾個坐頭排。":["sam",193959,18024],
+  "熱奶茶少奶，牛油多士呀。張舊報紙你睇唔睇？":["mui",104619,23249],
+  "你睇相下面行細字。開張嗰日，係你婆婆問人借部機。":["mui",127868,23249],
+  "照舊呀。我將最後嗰幾格放大咗。":["yu",379295,12147],
+  "睇吓櫥窗塊玻璃，映到半個人，仲有條孖辮。":["yu",391442,20767],
+  "照舊。呢條孖辮我點會唔認得呀？":["fong",161175,13453],
+  "佢話要影低晒成條街，等未出世嘅孫都有得睇。":["fong",174628,16718],
+  "熱檸茶走甜，加奶油多。夜晚我要返醫院，睇唔到添。":["ching",100962,19330],
+  "咁早開門，不如留場朝早畀我哋？我買頭一張飛。":["ching",120292,28082],
+  "照舊呀，放映機個掣換好喇。":["long",175280,14237],
+  "開早場，我一定較定兩個鬧鐘。":["long",189517,14367],
+  "熱鴛鴦就夠。早場？我交完更啱啱好！":["wing",335018,14237],
+  "你貼張手寫紙上門口，我幫你叫埋班師兄。":["wing",349255,17371],
+  "照舊啦，我送咗紮花畀帶位嗰個。":["yan",269452,14759],
+  "個個望住塊銀幕，可能冇人記得望吓佢。":["yan",284211,18286],
+  "熱咖啡一杯。今晚播完條街，再播你沖茶嗰段。":["mei",188209,17241],
+  "片尾留幾秒空白，等大家自己接落去。":["mei",205450,15282],
+  "照舊吖，開場前俾我坐低一陣先。":["sze",231966,13584],
+  "張寫住「帶位」嘅飛，其實係畀我自己。第一次可以由頭坐到散場。":["sze",245550,22726],
+  "照舊呀，等我坐多一陣。片尾嗰兩秒雨聲好熟。":["ching",148374,17633],
+  "係你沖茶？我返夜更成日都係聽住呢把聲等天光。":["ching",166007,21943],
+  "照舊呀。你阿爺話仲差一格未影。":["chan",366756,13453],
+  "梗係影你啦！成日匿喺收銀機後面，出嚟吖。":["chan",380209,16196],
+  "照舊。今次我較好自拍，大家一齊睇鏡頭。":["yu",412209,19461],
+  "唔使企到咁直，照平時咁嗌一句「入嚟坐吖」就得。":["yu",431670,18416],
+  "收工喇！沙嗲牛肉麵，硬身，唔該。":["wing",366626,12930],
+  "食飽先返去瞓，聽朝見！":["wing",379556,10579],
+  "沙嗲牛肉麵，硬身，唔該。":["wing",390135,14759],
+  "我要火腿通粉，腍啲走青，留返個窗邊位畀我吖。":["ho",312161,16196],
+  "下次拎埋條褲嚟，我幫你改短。":["ho",328357,11363],
+  "餐蛋麵，少湯，跟杯凍奶茶少冰。":["yu",450086,13453],
+  "食完趕去沖菲林，晏啲拎相畀你睇。":["yu",463539,13975],
+  "今朝要去開閘，麻煩你畀個餐蛋麵，走青。":["kei",296225,20767],
+  "個麵篩仲好襟用喎。得閒過嚟飲茶呀！":["kei",316992,16065],
+  "一碗火腿通粉，少湯。奶茶少奶。":["chan",396405,14759],
+  "我留咗份報紙喺度，等下一位睇。":["chan",411164,15412],
+  "啱啱去完花墟，畀碗沙嗲牛肉麵我，唔該。":["yan",302497,16326],
+  "今日啲劍蘭開得好靚，得閒行過嚟睇吓。":["yan",318823,16326],
+  "早晨！照舊吖，唔該。":["order",370415,10449,357480,10057],
+  "食完呢餐，一日都精神晒。":["order",380864,10318,367537,10057],
+  "行到攰，坐陣先。麻煩你，照舊。":["order",391182,17371,377594,16718],
+  "真係邊度都唔夠呢度坐得舒服。":["order",408553,14628,394312,13975],
+  "今日咁啱有時間，照舊啦！":["order",423181,12539,408287,12147],
+  "聽日又見喇，記得留返個位畀我。":["order",435720,18416,420434,17633],
+  "係呀，仲記得我鍾意食咩！":["order",454136,11624,438067,11102],
+  "梗係講多次畀你聽啦。":["order",465760,12800,449169,12408],
+  "差少少！我今日想食呢份呀。":["order",478560,10318,461577,9926],
+  "絲襪奶茶（少奶） ＋ 菠蘿油":["chan",426576,13975],
+  "凍檸茶（少甜、少冰） ＋ 奶油多":["yan",335149,13714],
+  "熱鴛鴦 ＋ 奶醬多":["wing",404894,9796],
+  "凍奶茶（少冰） ＋ 太陽蛋多士":["yu",477514,13584],
+  "熱檸茶（走甜） ＋ 牛油多士（烘燶少少）":["ho",339720,18024],
+  "齋啡 ＋ 菠蘿油":["kei",333057,11624],
+  "熱鴛鴦 ＋ 太陽蛋多士":["lok",142889,13975],
+  "凍檸茶（少甜） ＋ 奶醬多":["lin",150465,13061],
+  "熱檸茶（走甜） ＋ 奶油多":["ching",187950,12930],
+  "凍鴛鴦（少冰） ＋ 菠蘿油":["kit",140146,16718],
+  "絲襪奶茶（少奶） ＋ 牛油多士":["mui",151117,17110],
+  "齋啡 ＋ 牛油多士（烘燶少少）":["fai",140279,16979],
+  "凍奶茶（少甜、少冰） ＋ 奶油多":["lam",139100,13975],
+  "熱咖啡（少奶） ＋ 奶醬多":["sing",189778,13192],
+  "凍檸茶（少冰） ＋ 太陽蛋多士":["fat",159606,15673],
+  "熱檸茶（走甜） ＋ 菠蘿油":["fung",145239,13584],
+  "凍鴛鴦（少甜） ＋ 奶油多":["sze",268276,12539],
+  "絲襪奶茶（茶濃啲） ＋ 火腿通粉（腍啲）":["yung",182726,16196],
+  "凍檸茶（走冰） ＋ 沙嗲牛肉麵（硬啲）":["sam",211983,16849],
+  "熱檸茶（少甜） ＋ 太陽蛋多士":["fong",191346,13192],
+  "齋啡 ＋ 餐蛋麵（少湯）":["long",203884,12800],
+  "熱咖啡 ＋ 牛油多士（烘燶少少）":["mei",220732,21943]
+};
+
+return {guestCues};})();
+
 // game/content/cast.js
-const M104=(()=>{
+const M108=(()=>{
 // Shared speech cues. No device-specific voice names or user data.
 const voiceDemo='早晨呀！熱奶茶少奶，唔該。';
 const busCalls=['北河街有落，唔該！','司機，前面有落！'];
@@ -12094,11 +12800,349 @@ const recallResponses={
 
 return {voiceDemo,busCalls,highVoices,recallResponses};})();
 
+// game/audio/counter.js
+const M105=(()=>{
+// Read only complete combinations of written phrases. A new, unrecorded line
+// must never play somebody else's food order, or half a sentence.
+const {decodedClips,speechQueue}=M106;
+const {guestCues}=M107;
+const {highVoices,voiceDemo}=M108;
+
+const phrases=new Map();
+for(const text of Object.keys(guestCues)){
+  if(!phrases.has(text[0]))phrases.set(text[0],[]);
+  phrases.get(text[0]).push(text);
+}
+for(const choices of phrases.values())choices.sort((a,b)=>b.length-a.length);
+const pace={chan:.925,yan:1.022,wing:.973,yu:1.063,ho:.94,kei:1.047,lok:.99,lin:.971,ching:1.013,
+  kit:1.074,mui:.913,fai:.95,lam:1.044,sing:.92,fat:1.024,fung:.945,sze:1.035,yung:.94,
+  sam:1.008,fong:.962,long:1.054,mei:1.002};
+function speechPlan(text,id){
+  const high=highVoices.includes(id);
+  function split(at){
+    if(at===text.length)return [];
+    if(at&&(text[at]===' '||text[at]==='。'))return split(at+1);
+    for(const line of phrases.get(text[at])||[]){
+      if(!text.startsWith(line,at))continue;
+      const rest=split(at+line.length);
+      if(!rest)continue;
+      const cue=guestCues[line],pair=cue.length===5,i=pair&&high?3:1;
+      return [{line,at,pack:cue[0]+(pair?(high?'-h':'-l'):''),start:cue[i],size:cue[i+1]},...rest];
+    }
+    return null;
+  }
+  return text?split(0):null;
+}
+function localCantonese(){
+  try{
+    if(typeof window.SpeechSynthesisUtterance!=='function')return;
+    return window.speechSynthesis?.getVoices().find(v=>v.localService===true&&
+      /^(?:yue|zh-yue|zh-(?:(?:hant|hans)-)?hk)(?:-|$)/i.test(v.lang.replaceAll('_','-')));
+  }catch{}
+}
+const fileList=new Map();
+function asset({pack,start}){
+  const el=document.getElementById('voice-'+pack);
+  if(el.dataset.src)return el.dataset.src;
+  if(!fileList.has(pack))fileList.set(pack,JSON.parse(el.dataset.files));
+  return fileList.get(pack)[start];
+}
+async function readPack(url){
+  let bytes;
+  if(url.startsWith('data:')){
+    const data=atob(url.slice(url.indexOf(',')+1));
+    bytes=new Uint8Array(data.length);
+    for(let i=0;i<data.length;i++)bytes[i]=data.charCodeAt(i);
+  }else{
+    const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),9000);
+    try{
+      const r=await fetch(url,{credentials:'omit',signal:abort.signal});
+      if(!r.ok)throw Error('Voice download');
+      bytes=new Uint8Array(await r.arrayBuffer());
+      // A stale CDN or a captive portal must not turn old offsets into the
+      // wrong words. Web Crypto is optional in plain HTTP previews.
+      const hash=new URL(url,location.href).searchParams.get('v');
+      if(hash&&globalThis.crypto?.subtle){
+        const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
+        if(Array.from(digest.slice(0,5),x=>x.toString(16).padStart(2,'0')).join('')!==hash)
+          throw Error('Different voice version');
+      }
+    }finally{clearTimeout(timer)}
+  }
+  if(bytes[0]!==255)throw Error('Invalid voice file');
+  return bytes;
+}
+function guestVoice(prefs,mix){
+  const loaded=new Map(),pending=new Map(),decode=decodedClips();
+  let active=null,unlocked=false,player;
+  const volume=()=>[.58,1,1.26][prefs.voiceLevel]??1;
+  function fetchPack(clip){
+    const url=asset(clip);
+    const name=url.startsWith('data:')?clip.pack:url;
+    if(loaded.has(name))return Promise.resolve(loaded.get(name));
+    if(!pending.has(name)){
+      const request=readPack(url).then(bytes=>{
+        loaded.set(name,bytes);
+        if(loaded.size>(name===url?32:9))loaded.delete(loaded.keys().next().value);
+        return bytes;
+      }).finally(()=>pending.delete(name));
+      pending.set(name,request);
+    }
+    return pending.get(name);
+  }
+  async function segment(clip){
+    const pack=await fetchPack(clip);
+    const data=asset(clip).startsWith('data:')?pack.subarray(clip.start,clip.start+clip.size):pack;
+    if(data.length!==clip.size||data[0]!==255)throw Error('Incomplete clip');
+    return data;
+  }
+  function prime(plan){
+    for(const clip of plan)fetchPack(clip).catch(()=>{});
+  }
+  function prepare(text,id){
+    if(!prefs.voice||prefs.quiet||document.hidden)return;
+    const plan=speechPlan(text,id);
+    if(!plan?.length)return;
+    // The direct HTML player handles its own requests, including byte ranges.
+    if(!mix().ctx&&!asset(plan[0]).startsWith('data:')&&unlocked)return;
+    prime(plan);
+  }
+  function stop(state='stop'){
+    // No late download, decode or media event can speak for the next guest.
+    const old=active;
+    active=null;
+    if(!old)return;
+    clearTimeout(old.timer);
+    try{old.cleanup?.()}catch{}
+    if(old.playing&&!old.far)mix().foreground?.(false);
+    old.report?.(state);
+  }
+  function apply(){
+    if(prefs.quiet||document.hidden||(!prefs.voice&&!active?.preview))stop();
+    else active?.level?.();
+  }
+  function unlock(){unlocked=true}
+  function say(text,{id='',far=false,preview=false,report,onPlay}={}){
+    if(prefs.quiet||document.hidden||(!preview&&(!prefs.voice||!unlocked)))return;
+    if(far&&active)return;
+    stop();
+    const token=active={preview,report,far},rate=far?1.055:pace[id]||1;
+    const current=()=>active===token;
+    const end=()=>{if(current())stop('done')};
+    const fail=()=>{if(current())stop('failed')};
+    const {ctx,master,tables,foreground}=mix();
+    const plan=speechPlan(text,id);
+    const lengths=plan?.map(c=>c.size/(5000*rate))||[];
+    const total=lengths.reduce((a,b)=>a+b,0)||1+text.length*.29;
+    const arm=ms=>{
+      clearTimeout(token.timer);
+      token.timer=setTimeout(fail,ms);
+    };
+    const start=type=>{
+      if(!current())return;
+      arm(Math.max(12500,(total+10)*1000));
+      if(token.playing)return;
+      token.playing=true;
+      if(!far)foreground?.(true);
+      tables?.duck(.6);
+      report?.(type);
+      onPlay?.(total,()=>current()?(token.sample?.()??{index:-1,level:0,elapsed:0}):null);
+    };
+    function partAt(elapsed){
+      let sum=0;
+      for(const [i,len] of lengths.entries())if((sum+=len)>elapsed)return i;
+      return Math.max(0,lengths.length-1);
+    }
+    // Always require an explicitly installed local Cantonese voice. Never
+    // ask the system for its default language or a remote speech service.
+    function native(from=0){
+      if(!current())return;
+      const voice=localCantonese();
+      if(!voice)return fail();
+      token.sample=null;
+      try{
+        // A lost connection in the middle of an order must not repeat the
+        // greeting or leave a new guest speaking the rest of this ticket.
+        const offset=lengths.slice(0,from).reduce((n,k)=>n+k,0);
+        const line=new window.SpeechSynthesisUtterance(from?text.slice(plan[from].at):text);
+        line.voice=voice;line.lang=voice.lang;line.pitch=1;line.rate=rate;
+        token.level=()=>{line.volume=Math.min(1,(far?.28:.7)*volume())};
+        token.level();
+        line.onstart=()=>{
+          const time=performance.now();
+          token.sample=()=>{
+            const elapsed=offset+(performance.now()-time)/1000;
+            return {index:partAt(elapsed),elapsed};
+          };
+          start('native');
+        };
+        line.onend=end;line.onerror=fail;
+        token.cleanup=()=>{
+          line.onstart=line.onend=line.onerror=null;
+          window.speechSynthesis.cancel();
+        };
+        window.speechSynthesis.speak(line);
+      }catch{fail()}
+    }
+    function media(bytes,from=0){
+      // Use one reusable element. Direct URLs work on phones without Web
+      // Audio, without a Cantonese language pack, or without Blob playback.
+      if(!current())return;
+      try{
+        player??=new window.Audio();
+        const el=player;
+        const blob=bytes?URL.createObjectURL(new Blob([bytes],{type:'audio/mpeg'})):null;
+        let at=from,offset=lengths.slice(0,from).reduce((n,k)=>n+k,0),playing=false;
+        const release=()=>{
+          el.onended=el.onerror=el.onplaying=el.onwaiting=null;
+          el.pause();el.removeAttribute('src');el.load();
+          if(blob)URL.revokeObjectURL(blob);
+        };
+        const problem=()=>{
+          if(!current()||token.cleanup!==release)return;
+          const partial=playing||el.currentTime>.05;
+          token.cleanup=null;release();
+          // At a phrase boundary we may still have the rest in Cache Storage.
+          // Never repeat an already audible phrase if it failed part-way.
+          if(partial)fail();
+          else if(!blob)stored(at).catch(fail);
+          else native(from);
+        };
+        token.cleanup=release;
+        token.level=()=>{try{el.volume=Math.min(1,(far?.22:.79)*volume())}catch{}};
+        token.sample=()=>{
+          const elapsed=offset+(el.currentTime||0)/rate;
+          return playing?{index:blob?partAt(elapsed):at,elapsed}:{index:-1,level:0,elapsed};
+        };
+        const next=()=>{
+          if(!current())return;
+          playing=false;
+          el.src=blob||asset(plan[at]);
+          token.level();el.playbackRate=rate;
+          el.onwaiting=()=>{playing=false};
+          el.onplaying=()=>{playing=true;start('media')};
+          el.onended=()=>{
+            if(!current())return;
+            offset+=lengths[at];
+            if(!blob&&++at<plan.length)next();else end();
+          };
+          el.onerror=problem;
+          el.play()?.catch(problem);
+        };
+        next();
+      }catch{token.cleanup?.();token.cleanup=null;native(from)}
+    }
+    async function play(){
+      report?.('loading');
+      arm(12500);
+      if(!plan?.length)return native();
+      const direct=!asset(plan[0]).startsWith('data:');
+      if(direct&&(!ctx||ctx.state==='interrupted'))return media();
+      prime(plan);
+      if(ctx){
+        let queue,scheduled=0;
+        try{
+          for(const [index,clip] of plan.entries()){
+            const part=await decode(ctx,clip,segment);
+            if(!current())return;
+            if(ctx.state!=='running')throw Error('Audio paused');
+            if(!queue){
+              const gain=()=>(far?.29:1.07)*volume();
+              queue=speechQueue(ctx,master,rate,gain(),end);
+              token.cleanup=queue.stop;token.sample=queue.sample;
+              token.level=()=>queue.level(gain());
+            }
+            queue.push(part,index,index===plan.length-1);
+            scheduled++;start('recorded');
+          }
+          return;
+        }catch(error){
+          if(!current())return;
+          if(scheduled){
+            queue.drain(()=>{
+              if(!current())return;
+              queue.stop();token.cleanup=token.sample=token.level=null;
+              native(scheduled);
+            });
+            return;
+          }
+          token.cleanup?.();token.cleanup=null;
+          // Never bypass a known corrupt or incorrect file with a direct URL.
+          if(error?.message==='Different voice version'||error?.message==='Invalid voice file'||error?.message==='Incomplete clip')return native();
+        }
+      }
+      if(direct)return media();
+      return stored();
+    }
+    async function stored(from=0){
+      // A direct media player may bypass the browser cache. Try the verified
+      // in-memory segments before falling back to a local Cantonese voice.
+      try{
+        const parts=await Promise.all(plan.slice(from).map(segment));
+        if(!current())return;
+        const bytes=new Uint8Array(parts.reduce((n,b)=>n+b.length,0));
+        let pos=0;
+        for(const part of parts){bytes.set(part,pos);pos+=part.length}
+        media(bytes,from);
+      }catch{if(current())native(from)}
+    }
+    play().catch(fail);
+  }
+  return {unlock,say,apply,prepare,stop,preview:report=>say(voiceDemo,{preview:true,report}),
+    get active(){return !!active}};
+}
+
+return {speechPlan,localCantonese,guestVoice};})();
+
+// game/ui/voice.js
+const M104=(()=>{
+const {speechPlan}=M105;
+
+// Keep punctuation and spacing intact, including text between two clips.
+// One span per authored phrase gives the listener a cue without reflow.
+function dialogueText(text,id){
+  const plan=speechPlan(text,id);
+  if(!plan?.length)return text;
+  return plan.map((clip,i)=>'<span data-phrase="'+i+'">'+text.slice(clip.at,plan[i+1]?.at)+'</span>').join('');
+}
+function voiceIndicator(hud){
+  let hear,phrases,marked,read,state='stop';
+  function clear(){
+    marked?.classList.remove('speaking');marked=null;
+  }
+  function refresh(){
+    if(!hear)return;
+    const loading=state==='loading',failed=state==='failed';
+    hear.dataset.voice=loading?'loading':failed?'failed':read?'speaking':'idle';
+    hear.setAttribute('aria-label',loading?'載入緊配音':failed?'未聽到，撳呢度再試':'再聽一次');
+    hear.setAttribute('aria-busy',String(loading));
+  }
+  function bind(){
+    clear();hear=hud.querySelector('.hear');
+    phrases=hear?hud.querySelectorAll('[data-phrase]'):null;
+    refresh();
+  }
+  function report(value){
+    state=value;
+    if(['loading','stop','done','failed'].includes(value)){read=null;clear()}
+    refresh();
+  }
+  function playing(fn){read=fn;refresh()}
+  function update(){
+    if(!read||!phrases)return;
+    const frame=read(),next=phrases[frame?.index]||null;
+    if(next!==marked){clear();marked=next;next?.classList.add('speaking')}
+  }
+  return {bind,playing,report,update};
+}
+
+return {dialogueText,voiceIndicator};})();
+
 // game/core/dialogue.js
-const M103=(()=>{
+const M109=(()=>{
 // One source of truth for the dialogue card, replay button and voice player.
 const {feedback}=M14;
-const {recallResponses}=M104;
+const {recallResponses}=M108;
 
 function counterLine(s,t){
   if(s.phase==='thanks')return feedback(t);
@@ -12109,7 +13153,7 @@ function counterLine(s,t){
 return {counterLine};})();
 
 // game/ui/hours.js
-const M105=(()=>{
+const M110=(()=>{
 const {minutes,periodAt,interval}=M68;
 const {icon}=M93;
 const {neighbours}=M33;
@@ -12165,21 +13209,22 @@ function dayBreak(s){
 return {tableView,marketLabel,counterBreak,waiting,showTime,dayBreak};})();
 
 // game/ui/hud.js
-const M98=(()=>{
+const M99=(()=>{
 const {extension}=M70;
-const {scoreStrip}=M99;
+const {scoreStrip}=M100;
 const {icon}=M93;
-const {round,titleScreen}=M100;
-const {personalTop,personalNav,windowHud}=M101;
-const {displayHud}=M102;
+const {round,titleScreen}=M101;
+const {personalTop,personalNav,windowHud}=M102;
+const {displayHud}=M103;
 const {menu}=M16;
 const {ticket,nextStation,nextMove,usualChoices}=M63;
 const {pad}=M4;
 const {closingTime}=M3;
 const {lastMiss,note}=M14;
-const {counterLine}=M103;
+const {dialogueText}=M104;
+const {counterLine}=M109;
 const {interval}=M68;
-const {marketLabel,waiting,counterBreak,tableView}=M105;
+const {marketLabel,waiting,counterBreak,tableView}=M110;
 const tabs=[['counter','bell','出餐'],['drink','cup','水吧'],['food','bun','包檔'],['walk','walk','行吓']];
 function compactDocket(){
   const a=innerWidth/innerHeight;
@@ -12189,7 +13234,7 @@ function status(s,t,prefs){
   const between=s.phase==='between',closed=s.phase==='closed';
   const now=closed?closingTime:between?interval(s).clock:t.clock;
   return `<div class="topline">
-    <div class="status">
+    <div class="status${s.cash>=10000||s.day>=100?' long-till':''}${s.cash>=1000000||s.day>=10000?' full-till':''}">
       <button data-do="day" class="day" title="${t.shift.title}"><span>第 ${s.day} 日</span>${icon(closed?'moon':t.shift.weather,18)}<b id="live-clock">${now}</b>${closed?'':marketLabel(now)}</button>
       <button data-do="decor" class="cash" title="佈置、器材同待用餐">${icon('coin',17)}<b>$${s.cash}</b></button>
     </div>
@@ -12240,7 +13285,7 @@ function dialogue(s,t,prefs){
   }
   return `<section class="talk paper-card active-ui ${recall&&!s.recall?'quiz':''}">
     <div class="speaker"><b>${t.person.name}</b>${thanks&&r.stars?scoreStrip(r.stars):'<span>'+t.person.tag+'</span>'}${t.mode?'<em class="service-kind '+t.mode+'">'+(t.mode==='takeaway'?'外賣':'堂食')+'</em>':''}</div>
-    ${repeat}<div class="speech"><p>${say}</p>${receipt}</div>${control}
+    ${repeat}<div class="speech"><p>${repeat?dialogueText(say,t.id):say}</p>${receipt}</div>${control}
   </section>`;
 }
 function work(s,t,view,step){
@@ -12326,7 +13371,7 @@ function makeHud(ctx){
 return {compactDocket,makeHud};})();
 
 // game/ui/house.js
-const M107=(()=>{
+const M112=(()=>{
 const {icon}=M93;
 const {fittings,maxTickets,ticketPrice,thankYouAt,timingGain}=M71;
 const {neighbours}=M33;
@@ -12382,7 +13427,7 @@ function housePage(s,section,card,action){
 return {shopTabs,postCard,housePage};})();
 
 // game/ui/breakfast.js
-const M108=(()=>{
+const M113=(()=>{
 // These cards use the first three orders, so a recipe or price only changes in one place.
 const {firstBreakfast,breakfastDays}=M17;
 const {ticket,initialState}=M63;
@@ -12424,25 +13469,26 @@ async function fillBreakfast(R,overlay){
 return {breakfastMenu,fillBreakfast};})();
 
 // game/ui/pages.js
-const M106=(()=>{
+const M111=(()=>{
 const {about,receiptActions}=M92;
-const {appRow,appSheet,webApp}=M94;
-const {housePage,shopTabs,postCard}=M107;
+const {cacheOption}=M94;
+const {appRow,appSheet,webApp}=M95;
+const {housePage,shopTabs,postCard}=M112;
 const {regularNote}=M72;
-const {reputation}=M99;
+const {reputation}=M100;
 const {nextNote}=M14;
 const {previousTaste}=M15;
 const {icon,shopLogo}=M93;
-const {round}=M100;
-const {breakfastMenu}=M108;
-const {personalMenu}=M101;
+const {round}=M101;
+const {breakfastMenu}=M113;
+const {personalMenu}=M102;
 const {neighbours}=M33;
 const {menu,recipe,instruction}=M16;
 const {decor}=M36;
 const {shifts,chapterDay}=M64;
 const {ticket,buildMeal,summarize}=M63;
 const {pad}=M4;
-const {dayBreak}=M105;
+const {dayBreak}=M110;
 const {minutes,periodAt}=M68;
 function action(id,txt,ic='right',style='primary'){
   return `<button class="${style}" data-do="${id}">${ic?icon(ic,18):''}${txt}</button>`;
@@ -12483,8 +13529,13 @@ function settings(ctx){
     <button class="switch-row" data-do="pref:voice" role="switch" aria-checked="${prefs.voice}" aria-label="粵語讀白">
       <span>粵語讀白<small>街坊用廣東話落單同講食評</small></span><i></i>
     </button>
-    <button class="plain listen" data-do="listen" aria-label="試聽粵語讀白">${icon('sound',17)}試聽</button>
+    <button class="plain listen" data-do="listen" aria-label="試聽粵語讀白">${icon('sound',17)}<span>試聽</span></button>
+    <div class="voice-level" role="group" aria-label="街坊音量">
+      <span>街坊音量</span><div class="seg">${['細聲','正常','大聲'].map((name,i)=>
+        `<button data-do="voice-level:${i}" aria-pressed="${i===prefs.voiceLevel}">${name}</button>`).join('')}</div>
+    </div>
     <small id="voice-info" aria-live="polite">${prefs.quiet?'而家靜音中，撳「開返聲」先試聽。':webApp()?'內置配音，按需要載入，唔使裝語音包。':'內置配音，離線都聽到。'}</small>
+    ${cacheOption()}
   </div>`;
   const options=[['auto','自動'],['low','慳電'],['medium','標準'],['high','高清']].map(([key,txt])=>
     `<button data-do="quality:${key}" aria-pressed="${prefs.quality===key}">${txt}</button>`).join('');
@@ -12616,7 +13667,7 @@ function page(type,ctx){
     }
     case 'credits':return card(type,'製作小記',`<div class="credits"><h3>友心茶餐廳　YAU SUM CAFE</h3>
       <p>一間虛構嘅深水埗街坊茶餐廳。場景、人物、食物、音樂同聲效為呢個遊戲創作。街景經過藝術處理。</p>
-      <p>隔籬枱對話為原創，使用 Canto-TTS Nano 合成香港粵語。客人讀白使用裝置內置聲音。</p>
+      <p>街坊對白為原創，用 Canto-TTS Nano 合成香港粵語。內置配音播唔到時，會試用裝置上已有嘅粵語聲線。</p>
       <p>立體引擎　Three.js r180 ／ MIT</p><p>字體　昭源宋體、昭源黑體、霞鶩文楷 TC<br>本作使用重新命名嘅子集 ／ SIL OFL 1.1</p>
       <p>完整授權見遊戲檔案末段。進度只會儲喺本機。</p></div>`,action('close','返回','back'));
     case 'slip':return card('slip','今日收市紙',`<img class="snapshot receipt-art" src="${ctx.receiptArt}" alt="第 ${s.day} 日收市紙"><p class="fine">可以長按張相儲存，分享俾朋友睇吓今日條數。</p>`,receiptActions({day:s.day,receiptArt:ctx.receiptArt}));
@@ -12629,7 +13680,7 @@ function page(type,ctx){
 return {page};})();
 
 // game/play/target.js
-const M109=(()=>{
+const M114=(()=>{
 const T=M5;
 const {clamp}=M4;
 const {nextMove,ticket}=M63;
@@ -12731,7 +13782,7 @@ function targets(rig,stations,game,life){
 return {targets};})();
 
 // game/ui/album.js
-const M110=(()=>{
+const M115=(()=>{
 // Expose one new print per frame. Only previously met neighbours have slots.
 // No image data is kept in the player's save or fetched from the network.
 const {takeProfile}=M73;
@@ -12766,11 +13817,31 @@ async function fillAlbum(R,overlay){
 return {fillAlbum};})();
 
 // game/play/gesture.js
-const M111=(()=>{
-const {clamp,mix,smooth,wrap,TAU}=M4;
+const M116=(()=>{
+const {clamp,mix,smooth,wrap}=M4;
 const {motionTime,gesturePose,steerHand}=M83;
 const {extension}=M70;
 const {band,note}=M14;
+// Record the thumb vector on each event. A camera lean or a reach from the
+// distant spoon is not a turn, nor is a straight swipe through the centre.
+function orbit(center){
+  return {center,heading:null,angle:0,low:0,high:0,extent:0,turn:0};
+}
+function travel(path,x,y,radius){
+  const dx=x-path.center.x,dy=y-path.center.y,r=Math.hypot(dx,dy);
+  const angle=r<11||r>radius*2.5?null:Math.atan2(dy,dx);
+  const delta=path.heading==null||angle==null?0:wrap(angle-path.heading);
+  if(angle==null||Math.abs(delta)>1.85){
+    path.angle=path.low=path.high=0;
+  }else{
+    path.angle+=delta;
+    path.low=Math.min(path.low,path.angle);path.high=Math.max(path.high,path.angle);
+    path.extent=Math.max(path.extent,path.high-path.low);
+    if(Math.abs(delta)>.068)path.turn=Math.sign(delta);
+  }
+  path.heading=angle;
+  return path;
+}
 // A missed target affects taste, reviews and tips. Waiting is free.
 // Works with one pointer, including press-and-hold when there is no space to swipe.
 function gestures(cook,audio,onDone,notice,prefs={}){
@@ -12780,9 +13851,13 @@ function gestures(cook,audio,onDone,notice,prefs={}){
     if(a?.latched&&!a.finishing){stopDial();return true}
     if(a||!move)return false;
     cook.begin(s,station,move);
-    a={station,move,pointer,x,y,x0:x,y0:y,center,elapsed:0,distance:0,angle:0,sweep:0,steer:0,lift:0,speed:0,pace:1,k:0,end:0,finishing:false,quality:'ok',
+    a={station,move,pointer,x,y,x0:x,y0:y,center,elapsed:0,distance:0,sweep:0,steer:0,lift:0,speed:0,pace:1,k:0,end:0,finishing:false,quality:'ok',
        auto:move.gesture==='tap',reading:null,measured:move.gesture==='pour',latched:false,
        ...motionTime(move)};
+    if(move.gesture==='circle'){
+      a.anchor=orbit(center);a.cup=orbit(center);
+      for(const path of [a.anchor,a.cup])travel(path,x,y,clamp(Math.min(innerHeight,innerWidth)*.19,69,152));
+    }
     if(a.measured)a.time*=(prefs.slow?2.09:1.36)*(1+extension(s,station)/100);
     audio.play(move.id);
     const gauge=document.getElementById('meter');
@@ -12796,6 +13871,9 @@ function gestures(cook,audio,onDone,notice,prefs={}){
   }
   function drag(pointer,x,y){
     if(!a||a.finishing||a.auto||pointer!==a.pointer)return;
+    if(a.reanchoring){
+      a.x0+=x-a.x;a.y0+=y-a.y;a.x=x;a.y=y;a.reanchoring=false;return;
+    }
     const radius=clamp(Math.min(innerHeight,innerWidth)*.19,69,152);
     const {gesture}=a.move;
     if(gesture==='lift'){
@@ -12804,11 +13882,13 @@ function gestures(cook,audio,onDone,notice,prefs={}){
       a.steer=clamp((x-a.x0)/radius,-1,1);
       a.distance=clamp(a.distance+Math.abs(x-a.x)/(radius*1.73));
     }else if(gesture==='circle'){
-      const c=a.center;
-      const d1=Math.atan2(a.y-c.y,a.x-c.x),d2=Math.atan2(y-c.y,x-c.x);
-      if(Math.hypot(y-c.y,x-c.x)>11)a.angle+=wrap(d2-d1);
-      if(!a.turn&&Math.abs(a.angle)>.12)a.turn=Math.sign(a.angle);
-      a.distance=Math.max(a.distance,clamp(Math.abs(a.angle)/5.65));
+      // Keep both paths: some players follow the zooming cup, others start
+      // turning around the initial spot. A partial turn cannot borrow the
+      // missing arc from the other path.
+      const fixed=travel(a.anchor,x,y,radius),live=travel(a.cup,x,y,radius);
+      const best=live.extent>=fixed.extent?live:fixed;
+      if(best.turn)a.turn=best.turn;
+      a.distance=Math.max(a.distance,clamp(best.extent/5.65));
     }
     a.x=x;a.y=y;
   }
@@ -12888,7 +13968,13 @@ function gestures(cook,audio,onDone,notice,prefs={}){
         const label=a.measured?(a.finishing?note(a.move,count):goal?(a.latched?'撳停喇！':'放手喇！'):
           band(a.move,count)>0?'過咗喇！':a.latched?'金色位再撳':'金色位放手'):count+'%';
         const live=document.getElementById('live-value');
-        if(live&&live.textContent!==label)live.textContent=label;
+        if(live&&live.textContent!==label){
+          live.textContent=label;
+          if(a.measured){
+            const hint=document.querySelector('#act small');
+            if(hint)hint.textContent=a.finishing?(goal?'啱啱好':'已停低'):label;
+          }
+        }
         document.getElementById('reading')?.classList.toggle('on-goal',goal);
         document.getElementById('reading')?.classList.toggle('past-goal',a.measured&&band(a.move,count)>0);
         if(goal&&!a.ping&&!a.auto){audio.play('tap');a.ping=true}
@@ -12905,13 +13991,19 @@ function gestures(cook,audio,onDone,notice,prefs={}){
       cook.cancel();onDone(done.station,done.move,done.quality,done.reading);
     }
   }
-  return {active,begin,release,drag,cancel,tick,stopDial,get current(){return a}};
+  function rebase(center){
+    if(a){
+      a.center=center;a.reanchoring=true;
+      if(a.cup){a.anchor=orbit(center);a.cup=orbit(center)}
+    }
+  }
+  return {active,begin,release,drag,cancel,tick,stopDial,rebase,get current(){return a}};
 }
 
 return {gestures};})();
 
 // game/scene/tidy.js
-const M113=(()=>{
+const M118=(()=>{
 // An optional, short job on the existing serving tray. Local +Z faces the
 // player, so the same articulated right hand can be used as at the water bar.
 const {PI,TAU,mix,rng,range,clamp}=M4;
@@ -12995,11 +14087,11 @@ function trayCare(front,hands,prefs){
 return {trayCare};})();
 
 // game/play/service.js
-const M112=(()=>{
+const M117=(()=>{
 const {ticket}=M63;
 const {advance,interval,gapPlan,wipe}=M68;
-const {showTime}=M105;
-const {trayCare}=M113;
+const {showTime}=M110;
+const {trayCare}=M118;
 
 // The shop clock belongs to the room. It never selects a camera, moves the
 // player or accepts an order. Only the player answers the counter bell.
@@ -13090,38 +14182,41 @@ return {service};})();
 const M90=(()=>{
 const {receiptArt}=M91;
 const {shareGame}=M92;
-const {addToHome}=M94;
+const {keepVoices}=M94;
+const {addToHome}=M95;
 const {invest,lastPost}=M70;
 const {fittings}=M71;
 const {clamp}=M4;
 const {initialState,ticket,nextStation,nextMove,remember,accept,takeStep,serve,finish,tomorrow,toggle,pet,retry,trialDeck}=M63;
-const {saveGame,exportGame,importGame,writePrefs}=M95;
-const {reel,stationsFM}=M96;
+const {saveGame,exportGame,importGame,writePrefs}=M96;
+const {reel,stationsFM}=M97;
 const {decor}=M36;
-const {draftMenu,pickDish,pickTaste,makeBreak,moments,nextMoment}=M97;
+const {draftMenu,pickDish,pickTaste,makeBreak,moments,nextMoment}=M98;
 const {previewSet,unlocked,adjacentPiece}=M88;
-const {makeHud,compactDocket}=M98;
-const {page}=M106;
-const {targets}=M109;
-const {fillAlbum}=M110;
-const {fillBreakfast}=M108;
-const {gestures}=M111;
-const {service}=M112;
+const {makeHud,compactDocket}=M99;
+const {page}=M111;
+const {targets}=M114;
+const {fillAlbum}=M115;
+const {fillBreakfast}=M113;
+const {gestures}=M116;
+const {service}=M117;
 const {openDay,greet}=M68;
 const {note}=M14;
-const {counterLine}=M103;
-const {busCalls,voiceDemo}=M104;
+const {voiceIndicator}=M104;
+const {counterLine}=M109;
+const {busCalls,voiceDemo}=M108;
 const locations=['counter','drink','food','walk'];
 function controls({game,R,rig,stations,cafe,cook,life,audio}){
   const world=document.getElementById('world'),hud=document.getElementById('hud'),
     overlay=document.getElementById('overlay'),alert=document.getElementById('alert');
+  const indicator=voiceIndicator(hud);
   const aim=targets(rig,stations,game,life);
   const hands=gestures(cook,audio,stepDone,notice,game.prefs);
   const prefs=game.prefs;
   const nextTrial=trialDeck();
   const floor=service({game,rig,cafe,cook,life,audio,save,paintHud,reload,finish:doFinish,notice});
   game.draft=draftMenu();
-  let pressed=null,lastTouch=null,lastBus=0;
+  let pressed=null,lastTouch=null,lastBus=0,pendingStep=null;
   const helpStack=[];
   let clock=0,anim=0,previous=0,alertTimer,look=null,joy=null,lastStamp=0,
     lastRender=0,blocked=false,initialized=false;
@@ -13136,11 +14231,13 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
     if(game.saveProblem)notice('未能自動儲存。請去設定匯出存檔。',3900);
   }
   function paintHud(continuing=false){
-    hud.innerHTML=makeHud(game);
+    hud.innerHTML=makeHud(game);indicator.bind();
     hud.classList.toggle('continuing',continuing===true);
     hud.classList.toggle('landing',rig.blending);
     hud.classList.toggle('still',!prefs.motion);
     hud.classList.toggle('inspecting',rig.inspecting);
+    const card=game.view==='counter'&&hud.querySelector('.talk');
+    if(card)rig.frameCard(card.offsetTop,ticket(game.s).person.style);
     aim.rebuild();world.style.cursor='auto';
   }
   function syncFittings(){
@@ -13167,8 +14264,17 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
     if(!prefs.voice||prefs.quiet||s.personal||!['arrival','thanks'].includes(s.phase))return;
     const t=ticket(s);
     audio.say(counterLine(s,t),{id:t.id,
-      onPlay:seconds=>life.guest()?.speak(seconds,s.phase==='thanks'?s.today.at(-1)?.stars:0),
-      report:state=>{if(state==='failed'&&!game.page)notice('暫時播唔到，撳對白旁邊嘅喇叭再試。',2600)}
+      onPlay:(seconds,read)=>{
+        indicator.playing(read);
+        life.guest()?.speak(seconds,s.phase==='thanks'?s.today.at(-1)?.stars:0,read);
+      },
+      report:state=>{
+        indicator.report(state);
+        if(state==='failed'&&!game.page){
+          life.guest()?.speak(1.9,s.phase==='thanks'?s.today.at(-1)?.stars:0);
+          notice('未聽齊，撳對白旁邊嘅喇叭再試。',2600);
+        }
+      }
     });
   }
   function listen(){
@@ -13180,14 +14286,17 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
       done:'試聽完畢。'+(prefs.voice?'撳對白旁邊嘅喇叭可以再聽。':'打開「粵語讀白」就聽到街坊落單。'),
       stop:status.textContent,failed:'暫時播唔到，請連網再試，或者用 Safari、Chrome 開啟。'};
     audio.voice.preview(state=>{
-      status.textContent=messages[state];
+      status.textContent=messages[state]||messages.stop;
       status.classList.toggle('error',state==='failed');
-      button.setAttribute('aria-pressed',String(['loading','recorded','media','native'].includes(state)));
+      const playing=['loading','recorded','media','native'].includes(state);
+      button.setAttribute('aria-pressed',String(playing));
+      button.setAttribute('aria-label',playing?'停止試聽':'試聽粵語讀白');
+      button.querySelector('span').textContent=playing?'停止':'試聽';
     });
   }
   function modal(type,replace=false){
     if(type&&!game.page)floor.checkpointClock();
-    hands.cancel();rig.stop();look=null;joy=null;
+    dropPending();hands.cancel();rig.stop();look=null;joy=null;
     if(!replace&&game.page&&type!==game.page)helpStack.push(game.page);
     if(!type)helpStack.length=0;
     if(game.page==='settings')audio.silence();
@@ -13219,7 +14328,7 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
     }else if(!['counter','drink','food','noodle','walk','title','cat','room','booth','lookout','display','table'].includes(where))return;
     if(game.page)modal(null,true);
     if(!retain)notice('');
-    floor.cancelWipe();hands.cancel();look=null;joy=null;rig.stop();
+    dropPending();floor.cancelWipe();hands.cancel();look=null;joy=null;rig.stop();
     audio.silence();game.clean=false;
     const changed=where!==game.view;
     if(changed)game.folded=null;
@@ -13353,8 +14462,7 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
   }
   function snap(){
     // Take one clean render, without the HTML interface or any browser chrome.
-    R.render(0);
-    game.picture=world.toDataURL('image/jpeg',.94);
+    game.picture=R.photo();
     modal('picture');
   }
   function act(cmd){
@@ -13364,8 +14472,16 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
     if(hands.active()&&!['mute','settings','home','resume'].includes(id)){
       notice('做埋呢一步先。',880);return;
     }
-    if(!['mute','pref','start','accept','serve','finish','pet','buy','listen','hear'].includes(id))audio.play('tap');
+    if(!['mute','pref','start','accept','serve','finish','pet','buy','listen','hear','voice-level'].includes(id))audio.play('tap');
     switch(id){
+      case 'voice-level':{
+        const value=Number(arg);
+        if(![0,1,2].includes(value))break;
+        prefs.voiceLevel=value;writePrefs(prefs);
+        audio.voice.apply();
+        for(const key of overlay.querySelectorAll('.voice-level button'))key.setAttribute('aria-pressed',String(key.dataset.do===cmd));
+        break;
+      }
       case 'listen':listen();break;
       case 'hear':audio.start();speakGuest();break;
       case 'recenter':
@@ -13391,6 +14507,7 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
       case 'share':case 'copy-game':shareGame(id==='copy-game',notice);break;
       case 'add-home':modal(id);break;
       case 'native-install':addToHome(notice);break;
+      case 'keep-voice':keepVoices();break;
       case 'slip':
         if(s.phase==='closed'){game.receiptArt=receiptArt(s);modal('slip')}
         break;
@@ -13458,7 +14575,7 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
       case 'go':jump(arg);break;
       case 'docket':game.folded=!(game.folded??compactDocket());paintHud();break;
       case 'guess':
-        if(remember(s,arg)){save();paintHud();audio.play(s.recall==='right'?'yay':'order');life.guest()?.speak(2.1);speakGuest()}
+        if(remember(s,arg)){save();paintHud();audio.play(s.recall==='right'?'yay':'order');speakGuest();if(!audio.voice.active)life.guest()?.speak(2.1)}
         break;
       case 'accept':doAccept();break;
       case 'retry':
@@ -13504,6 +14621,32 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
       }
     }
   }
+  // Accept one explicit action while the camera settles on a station.
+  // Remember its exact recipe step and release. Never queue a canvas tap.
+  function dropPending(){
+    if(!pendingStep)return;
+    pendingStep=null;
+    hud.querySelector('.stepbox')?.classList.remove('queued');
+  }
+  function pressStep(pointer,x=0,y=0){
+    if(hands.active()||pendingStep||game.page)return;
+    if(!rig.moving){begin(pointer,x,y);return}
+    const step=nextMove(game.s,game.view);
+    if(!step)return;
+    pendingStep={pointer,x,y,view:game.view,s:game.s,id:step.id,released:false};
+    hud.querySelector('.stepbox')?.classList.add('queued');
+  }
+  function releaseStep(pointer){
+    if(pendingStep?.pointer===pointer)pendingStep.released=true;
+    else hands.release(pointer);
+  }
+  function landStep(){
+    if(!pendingStep||rig.moving)return;
+    const {pointer,x,y,view,s,id,released}=pendingStep;
+    dropPending();
+    if(view!==game.view||s!==game.s||nextMove(s,view)?.id!==id||game.page||document.hidden)return;
+    if(begin(pointer,x,y)&&released)hands.release(pointer);
+  }
   function begin(pointer,x=0,y=0){
     const move=nextMove(game.s,game.view);
     if(move&&!rig.moving&&!game.page){
@@ -13527,7 +14670,8 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
       const point=aim.nearest(innerWidth*.5,innerHeight*.5);
       if(point)return choose(point);
     }
-    if(!rig.moving&&!begin('key'))jump(nextStation(game.s));
+    if(nextMove(game.s,game.view))pressStep('key');
+    else if(!rig.moving)jump(nextStation(game.s));
   }
   function choose(q){
     if(['accept','serve','recipes','wipe','greet'].includes(q.name)||q.name.startsWith('watch:'))act(q.name);
@@ -13541,11 +14685,12 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
     const x=e.clientX,y=e.clientY,p=e.pointerId;
     const use=e.target.closest('[data-do]')?.dataset.do;
     if(e.isPrimary&&hands.current?.latched&&(use==='perform'||e.target===world)){
-      e.preventDefault();hands.stopDial();return;
+      e.preventDefault();handledTouch(e);hands.stopDial();return;
     }
     if(use==='perform'){
+      if(!e.isPrimary||game.page)return;
       e.preventDefault();e.target.closest('button')?.setPointerCapture(p);
-      begin(p,x,y);return;
+      pressStep(p,x,y);return;
     }
     // Browsers sometimes suppress the click after a fast swipe. The fixed HUD
     // has no scrollable controls, so an in-bounds touch release is unambiguous.
@@ -13603,6 +14748,12 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
   }
   function up(e){
     const p=e.pointerId,cancelled=e.type==='pointercancel';
+    // Some mobile browsers grant audio activation at touch release only.
+    if(!cancelled&&e.isPrimary&&e.pointerType==='touch'&&audio.state!=='running')audio.start();
+    if(pendingStep?.pointer===p){
+      if(cancelled)dropPending();else{handledTouch(e);releaseStep(p)}
+      return;
+    }
     if(pressed?.p===p){
       const {button}=pressed;pressed=null;
       if(!cancelled&&!game.page&&button.isConnected&&!button.disabled&&
@@ -13640,6 +14791,7 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
       e.preventDefault();
       if(game.page)close();
       else if(game.clean)act('unhide');
+      else if(pendingStep)dropPending();
       else if(hands.active()){hands.cancel();paintHud()}
       else if(game.view==='table')jump('counter');
       else if(['cat','room','booth'].includes(game.view))jump('walk');
@@ -13687,13 +14839,22 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
     }
   }
   function clearInput(){
-    pressed=null;look=null;
+    dropPending();pressed=null;look=null;
     if(joy)joy.el.firstElementChild.style.transform='';
     joy=null;rig.stop();aim.pointer(null);
     if(hands.active()){hands.cancel();paintHud()}
   }
   function resize(){
-    R.resize();rig.resize();lastRender=0;clearInput();
+    R.resize();rig.resize();lastRender=0;
+    // Mobile address bars change the visible height even mid-pour. Keep the
+    // exact needle, pointer capture and HUD. Actual cancellation still aborts.
+    if(hands.active()){
+      const finish=stations[game.view]?.props.finish;
+      if(finish)hands.rebase(rig.screen(finish.world));
+      return;
+    }
+    if(pendingStep)return;
+    clearInput();
     if(initialized){game.folded=null;paintHud()}
   }
   function hook(){
@@ -13703,7 +14864,7 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
     window.addEventListener('keydown',keydown);
     window.addEventListener('keyup',e=>{
       rig.keys.delete(e.code);
-      if(['Space','KeyE','Enter'].includes(e.code))hands.release('key');
+      if(['Space','KeyE','Enter'].includes(e.code))releaseStep('key');
     });
     document.addEventListener('click',e=>{
       const a=e.target.closest('[data-do]');
@@ -13717,7 +14878,7 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
         e.preventDefault();
         if(a.dataset.do==='perform'&&e.detail===0){
           if(hands.current?.latched)hands.stopDial();
-          else if(!hands.active()){begin('keyboard');hands.release('keyboard')}
+          else if(!hands.active()){pressStep('keyboard');releaseStep('keyboard')}
         }
         else act(a.dataset.do);
       }else if(e.target.classList.contains('shade'))close();
@@ -13749,7 +14910,10 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
     const talk=audio.tick(game.page?0:rig.speed,cafe.city,life.sky,game.page?'menu':game.view,R.camera,game.s.phase);
     if(talk&&prefs.motion)life.neighbourTalk(talk);
     if(game.page&&lastRender&&ts-lastRender<190&&!rig.moving)return;
-    const interval=(R.mobile&&(!hands.active()||R.tier===0)&&!rig.moving&&game.view!=='walk')?30:14;
+    const stable=!rig.moving&&!hands.active()&&!game.wiping;
+    const idle=R.mobile&&stable&&!joy&&!look&&!pressed&&!pendingStep&&!audio.voice.active&&
+      game.view==='counter'&&game.s.phase==='between'&&!life.path.active&&!life.floor.active;
+    const interval=idle?40:R.mobile&&(stable||R.tier===0)&&!rig.moving&&game.view!=='walk'&&!look?30:14;
     if(lastRender&&ts-lastRender<interval)return;
     const stepTime=lastRender?Math.min(.1,(ts-lastRender)/1000):dt;
     lastRender=ts;
@@ -13763,6 +14927,9 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
     if(cook.hands.root.parent)cook.hands.clock(life.sky.hour);
     const f=rig.update(stepTime,anim,hands.current?.move.id,hands.current?.pose,
       game.s.phase==='between'?life.floor.people.at(-1):null);
+    landStep();indicator.update();
+    const circle=hands.current?.cup;
+    if(circle)circle.center=rig.screen(stations[game.view].props.finish.world);
     const zone=rig.zone,hadDiners=life.floor.active;
     if(zone==='noodle')stations.noodle.boil(anim,cook.active?.action==='blanch'?1:0);
     stations.kitchen.visible=!['counter','title','booth','window','lookout','cat','table'].includes(zone);
@@ -13776,11 +14943,13 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
       }
     }
     floor.afterFrame(input);
-    const movingLight=hands.active()||game.wiping||life.path.active||life.floor.active||(zone==='counter'&&prefs.motion);
-    const refresh=hadDiners!==life.floor.active||movingLight&&ts-lastStamp>(R.mobile?81:38);
+    const actor=zone==='counter'&&life.guest()&&prefs.motion;
+    const active=hands.active()||game.wiping||life.path.active||life.floor.active;
+    const shadowDelay=!R.mobile?38:active?82:180;
+    const refresh=hadDiners!==life.floor.active||!game.page&&(active||actor)&&ts-lastStamp>shadowDelay;
     if(refresh)lastStamp=ts;
     R.zone(zone,refresh);
-    R.render(f);
+    R.render(f,!game.page&&!idle,stable&&!rig.moving&&!hands.active());
     aim.update(hands.active(),!!game.page);
   }
   function frame(ts){draw(ts);requestAnimationFrame(frame)}
@@ -13798,680 +14967,10 @@ function controls({game,R,rig,stations,cafe,cook,life,audio}){
 
 return {controls};})();
 
-// game/content/guest-cues.js
-const M116=(()=>{
-// Generated by tools/guest-pack.py. Pack name and byte ranges of standalone MP3 clips.
-const guestCues={
-  "早晨呀！熱奶茶少奶，唔該。":["sample",0,14237],
-  "北河街有落，唔該！":["order",0,13192,0,12669],
-  "司機，前面有落！":["order",13192,10579,12669,10188],
-  "早晨！":["order",23771,4571,22857,4571],
-  "收工喇！":["order",28342,3918,27428,4049],
-  "今日都係照舊呀，唔該！":["order",32260,11755,31477,11494],
-  "外賣呀。":["order",44015,3265,42971,3396],
-  "拎走吖。":["order",47280,4049,46367,3918],
-  "幫我包起吖。":["order",51329,5224,50285,5094],
-  "唔該，外賣。":["order",56553,7053,55379,6922],
-  "堂食呀。":["order",63606,4310,62301,4310],
-  "我喺度慢慢嘆吖。":["order",67916,8620,66611,8359],
-  "我坐入面呀。":["order",76536,5224,74970,5094],
-  "熱奶茶少奶，唔該。":["order",81760,10971,80064,10579],
-  "畀杯飛砂走奶我吖。":["order",92731,10318,90643,9926],
-  "熱檸茶走甜，唔該！":["order",103049,10841,100569,10449],
-  "一杯凍檸茶，少甜少冰呀。":["order",113890,11233,111018,10841],
-  "我要奶茶茶濃啲，配個菠蘿油。":["order",125123,14759,121859,14237],
-  "太陽蛋多士，唔該！":["order",139882,12016,136096,11624],
-  "唔該熱鴛鴦一杯。":["order",151898,7445,147720,7184],
-  "奶醬多，烘香啲呀。":["order",159343,10971,154904,10710],
-  "要份太陽蛋多士，凍檸茶少甜。":["order",170314,14890,165614,14367],
-  "凍奶茶走冰，加個菠蘿油。":["order",185204,10841,179981,10449],
-  "飛砂走奶，牛油多士烘燶少少。":["order",196045,13453,190430,12930],
-  "一份奶油多，唔該。":["order",209498,12539,203360,12016],
-  "一杯熱奶茶，跟個菠蘿油。":["order",222037,13061,215376,12539],
-  "畀份奶醬多我呀。":["order",235098,8098,227915,7837],
-  "凍鴛鴦少甜，唔該！":["order",243196,9535,235752,9273],
-  "熱咖啡少奶，唔該。":["order",252731,11363,245025,10971],
-  "唔該凍檸茶少冰。":["order",264094,9535,255996,9273],
-  "沙嗲牛肉麵，硬身啲吖。":["order",273629,12669,265269,12147],
-  "餐蛋麵少湯，唔該晒。":["order",286298,10710,277416,10318],
-  "火腿通粉，煮腍啲走青。":["order",297008,11363,287734,10971],
-  "沙嗲牛肉麵，跟杯凍奶茶少冰。":["order",308371,15543,298705,15020],
-  "咁早就抹到張枱識照鏡。":["chan",0,15151],
-  "張馬經摺好擺喺度，留畀人睇。":["chan",15151,14106],
-  "出面落到成條街都係水呀！":["order",323914,13584,313725,13061],
-  "借個位擺遮吖。":["order",337498,11755,326786,11233],
-  "好彩行得快，差啲濕晒。":["order",349253,10449,338019,10057],
-  "又落過喇，等我抹吓對鞋先。":["order",359702,14106,348076,13584],
-  "我帶咗份報紙，坐窗邊慢慢睇。":["chan",29257,17371],
-  "電車行完一圈，又係時候嚟呢度坐吓。":["chan",46628,13845],
-  "我未開口，你隻杯已經暖好喇。":["chan",60473,12669],
-  "留返張馬經畀我，下晝我帶個孫嚟。":["chan",73142,15673],
-  "拎返屋企，陪個孫一齊睇報紙。":["chan",88815,13714],
-  "隔籬檔幫我睇住啲花，快脆食啲嘢先。":["yan",0,16196],
-  "行過聞到陣牛油香，頂唔順喇。":["yan",16196,16196],
-  "今日啲薑花好靚，走嗰陣送兩枝畀你。":["yan",32392,15151],
-  "一陣又要去花墟攞貨喇。":["yan",47543,18286],
-  "知你唔鍾意太香，今日留咗支桔梗畀你。":["yan",65829,17763],
-  "聽朝開閘，門柄上面個花圈係我紮㗎。":["yan",83592,18547],
-  "阿媽睇住花檔，等我返去替佢吖。":["yan",102139,13975],
-  "頭先兜咗三個圈先有位泊。":["wing",0,12800],
-  "出面條街塞到郁都唔郁。":["wing",12800,14498],
-  "啱啱泊到個位，趁有時間坐陣先。":["wing",27298,13322],
-  "陣間交更，我叫拍檔都過嚟幫襯。":["wing",40620,14498],
-  "收咗旗，一路諗住你個奶醬多。":["wing",55118,17371],
-  "新拍檔問邊度有好嘢食，我直頭車咗佢嚟。":["wing",72489,16326],
-  "架的士泊咗喺街口，唔該晒！":["wing",88815,12408],
-  "等我放低部相機先。":["yu",0,9926],
-  "門口盞燈影相好靚喎。":["yu",9926,10449],
-  "啱啱喺北河街影咗卷相，等我沖出嚟畀你睇。":["yu",20375,18808],
-  "呢個位影出去，啲光靚到呢！":["yu",39183,11886],
-  "借張單畀我打吓白平衡，唔該晒。":["yu",51069,14237],
-  "你話張相唔好影你，結果隻手入咗鏡，靚到呢！":["yu",65306,18155],
-  "等我返黑房沖埋筒菲林先。":["yu",83461,13192],
-  "嗱，幫你改好件衫喇。":["ho",0,10841],
-  "你個衫袋穿咗個窿喎。":["ho",10841,14367],
-  "樓上部衣車又卡線，我落嚟唞吓先。":["ho",25208,15804],
-  "等陣要返上去改褲腳喇。":["ho",41012,13714],
-  "你件圍裙甩咗粒鈕，食完我幫你釘返。":["ho",54726,14628],
-  "今日我放自己半日假，同你阿爺飲杯茶先。":["ho",69354,16196],
-  "樓上有客嚟試衫，我行先喇。":["ho",85550,13453],
-  "閘都未拉晒就聞到陣香味。":["kei",0,14759],
-  "守住個檔，家陣先行得開。":["kei",14759,13061],
-  "聽日拎兩粒螺絲過嚟，幫你收緊張凳。":["kei",27820,18416],
-  "我喺對面睇住檔，得閒過嚟傾吓偈。":["kei",46236,15804],
-  "啲散紙唔使找住，等我搵吓有冇銀仔。":["kei",62040,14759],
-  "有人成日問我食乜好，我話行過兩間舖就知。":["kei",76799,22726],
-  "隔籬舖開緊工，我拎返去先喇。":["kei",99525,15673],
-  "啱啱過咗兩班車，總算有得唞。":["lok",0,16457],
-  "今日揸足兩轉先有得食。":["lok",16457,10841],
-  "揸咗成朝車，到我搭吓人哋架車返屋企喇。":["lok",27298,20637],
-  "今日長沙灣道好順，一路綠燈過嚟。":["lok",47935,15151],
-  "今朝開車見到你喺度揮手呀！":["lok",63086,12669],
-  "以後我收車就過嚟報到，唔使留位，我等得。":["lok",75755,17633],
-  "下一轉要過海，啱啱趕得切！":["lok",93388,10318],
-  "今朝街市逼到水洩不通呀！":["lin",0,13061],
-  "今日啲菜心靚到識發光。":["lin",13061,13192],
-  "今日啲菜心好嫩，收檔留兩扎畀你吖。":["lin",26253,13845],
-  "仔仔識得幫手磅菜喇，我終於有得坐低。":["lin",40098,19592],
-  "啲芥蘭今朝啱啱到，留咗扎靚嘅畀你。":["lin",59690,16065],
-  "我個仔話認得你陣奶茶味，隔兩檔就聞到。":["lin",75755,21682],
-  "菜檔得個仔一個，返去幫手先。":["lin",97437,13453],
-  "啱啱交更，個人仲未醒晒。":["ching",0,12539],
-  "今日成更都未坐過。":["ching",12539,11494],
-  "醫院嗰部汽水機又壞咗，嚟呢度飲返杯先。":["ching",24033,15804],
-  "我較低咗電話聲，等我靜靜哋坐陣吖。":["ching",39837,15020],
-  "忙起上嚟唔記得飲水，唔該畀杯暖水我吖。":["ching",54857,14628],
-  "夜更幾攰都好，見到你哋開咗閘就安心。":["ching",69485,19200],
-  "交完更喇，拎返屋企慢慢嘆。":["ching",88685,11624],
-  "等我抖啖氣先，啱啱上完六樓。":["kit",0,16588],
-  "今日啲單密到呢，勁 chur。":["kit",16588,12277],
-  "啱啱行完七層樓梯，對腳軟晒。":["kit",28865,15151],
-  "下晝嗰轉要送去黃金，我有時間慢慢食。":["kit",44016,16457],
-  "送咗成朝外賣，終於輪到我開餐。":["kit",60473,15020],
-  "呢頭我熟過導航，見到友心就知就嚟到。":["kit",75493,14367],
-  "送埋呢轉去黃金就有得抖喇！":["kit",89860,13322],
-  "我帶咗份報紙，睇唔睇呀？":["mui",0,9926],
-  "你哋仲有冇人睇波版呀？":["mui",9926,15412],
-  "留咗份馬經畀陳伯，一陣叫佢過嚟攞。":["mui",25338,16065],
-  "阿欣今日喺花檔走唔開，食完帶個包畀佢。":["mui",41403,15543],
-  "連載大結局喇，我摺定嗰版畀你。":["mui",56946,15673],
-  "你婆婆以前都係睇完副刊先睇頭版㗎。":["mui",72619,18547],
-  "我返報紙檔喇，留份晚報畀你吖。":["mui",91166,12930],
-  "借你塊玻璃照吓啲字直唔直。":["fai",0,13975],
-  "今日唔寫字，過嚟扮吓熟客。":["fai",13975,11886],
-  "我喺窗邊度緊個字，下次畫張餐牌畀你。":["fai",25861,17502],
-  "上次借咗你支鉛筆，今次記得帶返喇。":["fai",43363,13845],
-  "油漆未乾，等我喺度偷吓閒先。":["fai",57208,16718],
-  "招牌對咗咁多年，合埋眼都寫得返個「心」字。":["fai",73926,16588],
-  "等招牌啲油乾嗰陣，可以慢慢嘆喇。":["fai",90514,13192],
-  "份功課終於交咗，鬆晒。":["lam",0,14628],
-  "啱啱交完功課，個人放空晒。":["lam",14628,15020],
-  "我借個卡位畫兩筆，好快就走㗎。":["lam",29648,12930],
-  "呢張枱啲雲石紋，好似一幅香港地圖呀。":["lam",42578,15020],
-  "呢個位影相真係世一，光又靚。":["lam",57598,14498],
-  "話就話落嚟 hea 一陣，坐低又畫咗半本簿。":["lam",72096,19330],
-  "我返去趕埋張圖，聽日再嚟坐。":["lam",91426,15804],
-  "麻煩你呀，我洗乾淨手先。":["sing",0,12930],
-  "張餐牌啲字夠大，啱我睇。":["sing",12930,18155],
-  "我有盒舊鉛字，啱啱好砌到你哋個舖名。":["sing",31085,17502],
-  "隔籬間印刷舖開咗機，聽唔聽到咔嚓咔嚓聲？":["sing",48587,23510],
-  "依家人人用電話，我都係鍾意揸住張單。":["sing",72097,15151],
-  "你張餐牌最後嗰粒「茶」字，係我後生嗰陣執嘅。":["sing",87248,24033],
-  "印刷舖開緊機，行先一步喇。":["sing",111281,15282],
-  "啱啱執好個檔，餓到個胃打鼓。":["fat",0,16326],
-  "你出面隻貓又跟住我喇。":["fat",16326,12669],
-  "嗰條黃花魚留咗畀你，今晚清蒸啱晒。":["fat",28995,15935],
-  "換咗對乾鞋先敢入嚟，費事整濕你個地。":["fat",44930,21420],
-  "下晝返批靚魚，你過嚟望望吖。":["fat",66350,13453],
-  "習慣咗你呢度杯茶，去第二度硬係爭咁啲。":["fat",79803,19592],
-  "我返魚檔先，聽朝留條靚魚畀你。":["fat",99395,19722],
-  "開嗓之前過嚟醫吓肚先。":["fung",0,13714],
-  "陣間要開聲，唔講咁多住。":["fung",13714,12016],
-  "今日教咗成班街坊唱子喉，等我抖抖把聲先。":["fung",25730,19330],
-  "你哋撳鐘嗰聲好清脆，有啲似我哋塊叮叮呀。":["fung",45060,17763],
-  "隔籬枱啲杯碟聲，啱晒我今日教嗰段板。":["fung",62823,15151],
-  "幾時聽我唱返段？第一行留咗個位畀你喇。":["fung",77974,16718],
-  "班學生等緊我開腔，唔該晒！":["fung",94692,16065],
-  "睇戲前搵啲嘢食先。":["sze",0,13845],
-  "啱啱散場，個個都仲講緊個結局。":["sze",13845,14367],
-  "帶咗成晚位，今日到你帶我喇。":["sze",28212,12930],
-  "戲飛撕走一半，淨低嗰半我由細儲到大。":["sze",41142,20767],
-  "開場前嗰幾秒，成間戲院靜晒，我最鍾意。":["sze",61909,24555],
-  "我唔劇透，淨係提你記住睇埋片尾。":["sze",86464,13061],
-  "而家我撕親飛都會諗起友心嗰晚。":["sze",99525,16718],
-  "下一場就開，拎返去同同事分吖。":["sze",116243,14106],
-  "我拍乾淨啲木糠先入嚟。":["yung",0,11102],
-  "張枱唔使再攝紙仔喇。":["yung",11102,12800],
-  "張櫈郁兩郁？等我食完幫你上返實。":["yung",23902,14498],
-  "今日開倉，搵返把老豆用過嘅木刨。":["yung",38400,14890],
-  "啲木都有紋路，順住佢嚟就得。":["yung",53290,11755],
-  "啲櫈好坐吖嘛？邊張唔妥同我講。":["yung",65045,15412],
-  "你張櫈瞓喺倉度咁多年，依家日日有人坐。":["yung",80457,18286],
-  "我返大南街，啲木啱啱送到。":["yung",98743,17763],
-  "啱啱帶完隊，熱到成身水。":["sam",0,15282],
-  "頭先班細路追住我跑，攰到呢。":["sam",15282,14759],
-  "班細路今日第一次自己劃好個場。":["sam",30041,17633],
-  "收操喇，個波仲喺我個袋度。":["sam",47674,14628],
-  "屋企煲茶落薑，喺你度我就飲檸茶。":["sam",62302,18155],
-  "班細路話下次贏波要嚟你度慶功。":["sam",80457,18024],
-  "你仲記得我杯嘢走冰，抵我行遠兩個街口。":["sam",98481,19200],
-  "帶返去球場，趁班細路熱身嗰陣食。":["sam",117681,17110],
-  "蒸完最後一籠，對手仲熱辣辣。":["fong",0,11755],
-  "難得行得開，過嚟探吓你。":["fong",11755,11755],
-  "執完尾籠蝦餃，終於輪到我坐低。":["fong",23510,16718],
-  "今晚教孫女包叉燒包，佢話想整貓耳仔。":["fong",40228,16457],
-  "細個跟阿媽飲茶，張點心紙我負責揸。":["fong",56685,13453],
-  "你阿爺仲有冇偷食馬拉糕呀？":["fong",70138,14237],
-  "你一揭個蓋，我已經知今日啲火候啱晒。":["fong",84375,17371],
-  "拎返去畀個孫試吓你嘅手勢。":["fong",101746,15935],
-  "今朝醒早咗，估唔到早過個鬧鐘。":["long",0,17894],
-  "嚟到你度，我隻錶都行慢啲。":["long",17894,9143],
-  "有冇聽到？你個掛鐘同師傅嗰個一樣聲。":["long",27037,17894],
-  "放大鏡戴成日，擰甩先見到你個招牌。":["long",44931,15673],
-  "朝早較好晒啲鐘，我自己就差啲遲到。":["long",60604,18416],
-  "你呢度個鐘快咗兩分鐘，係咪驚我遲到呀？":["long",79020,16718],
-  "師傅話我終於出師，我諗住第一個話你知。":["long",95738,20506],
-  "今日得師傅睇舖，我返去換更先。":["long",116244,18547],
-  "行過聽到首歌，我識唱喎。":["mei",0,12669],
-  "頭先執碟，執到忘晒形。":["mei",12669,10579],
-  "頭先有人哼咗三粒音，我竟然搵得返隻碟。":["mei",23248,15412],
-  "今日開舖第一隻，播返細個聽嗰張。":["mei",38660,16979],
-  "落雨嗰陣聽黑膠，分唔到邊啲係沙沙聲。":["mei",55639,14890],
-  "陣間上嚟聽歌呀，新到嗰隻好啱你。":["mei",70529,15804],
-  "樓上長期留咗對耳筒畀你，收舖就上嚟啦。":["mei",86333,18547],
-  "拎返樓上，開住唱機慢慢嘆。":["mei",104880,12669],
-  "我拎走喇，唔該晒。":["review",0,9926,0,9535],
-  "帶返去慢慢嘆，唔該！":["review",9926,12800,9535,12408],
-  "啱啱好，趕得切架車。":["review",22726,12930,21943,12408],
-  "嘩，個蛋黃仲好靚！等我返去影張相先。":["review",35656,20506,34351,19592],
-  "下次加多啲奶吖。":["review",56162,9926,53943,9535],
-  "奶同茶啱啱好！":["review",66088,9926,63478,9535],
-  "下次少返啲奶吖。":["review",76014,9404,73013,9143],
-  "今次奶量啱喇，你記得喎！":["review",85418,9535,82156,9143],
-  "上次奶少咗呀。":["review",94953,10710,91299,10188],
-  "上次奶多咗呀。":["review",105663,11624,101487,11233],
-  "淡奶落得咁少，澀到飲唔到喎。":["review",117287,13845,112720,13322],
-  "成杯都係奶味，下次少返啲奶吖。":["review",131132,15282,126042,14759],
-  "我叫少奶喎，成杯都係奶味。下次少返啲奶吖。":["review",146414,19330,140801,18547],
-  "咖啡味可以重啲。":["review",165744,13714,159348,13192],
-  "咖啡夠香喎！":["review",179458,10971,172540,10579],
-  "咖啡味重咗少少。":["review",190429,14890,183119,14237],
-  "今次杯啡啱晒，你記得喎！":["review",205319,13975,197356,13453],
-  "上次啡太淡呀。":["review",219294,12147,210809,11755],
-  "上次啡太濃呀。":["review",231441,9273,222564,9012],
-  "淡到似水，聞唔到咖啡香㗎。":["review",240714,21551,231576,20637],
-  "杯啡濃到苦晒，一啖都醒神喇。":["review",262265,12669,252213,12277],
-  "茶底再濃啲就正喇。":["review",274934,11624,264490,11102],
-  "茶味好香！":["review",286558,7184,275592,7053],
-  "茶味重咗少少喎。":["review",293742,15935,282645,15282],
-  "今次茶味啱啱好，多謝晒！":["review",309677,12930,297927,12408],
-  "上次茶太淡呀。":["review",322607,11886,310335,11494],
-  "上次茶太濃呀。":["review",334493,9404,321829,9012],
-  "杯茶咁淡，似飲緊熱水咁。":["review",343897,10971,330841,10579],
-  "茶味太澀喇，飲完成個口都乾晒。":["review",354868,16196,341420,15543],
-  "再甜少少就好喇。":["review",371064,12930,356963,12408],
-  "甜度啱晒我！":["review",383994,9665,369371,9404],
-  "下次落少啲糖水吖。":["review",393659,9926,378775,9535],
-  "今次啱甜喇，你記得喎！":["review",403585,11755,388310,11363],
-  "上次唔夠甜呀。":["review",415340,9796,399673,9404],
-  "上次甜得滯呀。":["review",425136,9143,409077,8882],
-  "飲落淨係得茶澀味，落漏糖水呀？":["review",434279,12669,417959,12147],
-  "甜到漏呀！飲兩啖就要搵水漱口。":["review",446948,15412,430106,14890],
-  "我叫少甜㗎，呢杯甜到黐住個口呀！":["review",462360,15282,444996,14628],
-  "再烘耐少少就正喇。":["review",477642,12408,459624,12016],
-  "塊多士夠脆！":["review",490050,4963,471640,4833],
-  "烘得深色咗少少。":["review",495013,8620,476473,8359],
-  "今次烘得啱啱好，多謝晒！":["review",503633,13061,484832,12539],
-  "上次未夠脆呀。":["review",516694,10579,497371,10318],
-  "上次烘燶咗呀。":["review",527273,9012,507689,8751],
-  "塊包仲係腍嘅，係咪未烘過呀？":["review",536285,13975,516440,13453],
-  "一咬成口燶味，塊多士烘過龍喇。":["review",550260,16718,529893,16065],
-  "我話燶少少啫，依家燶到苦晒喇。":["review",566978,15020,545958,14367],
-  "隻蛋再煎耐啲吖。":["review",581998,9143,560325,8882],
-  "隻蛋煎得靚！":["review",591141,7837,569207,7575],
-  "我想個蛋黃流心啲。":["review",598978,11886,576782,11494],
-  "今次個蛋黃啱晒，你記得喎！":["review",610864,14890,588276,14237],
-  "上次隻蛋太生呀。":["review",625754,10971,602513,10579],
-  "上次隻蛋太老呀。":["review",636725,11494,613092,11102],
-  "隻蛋啲蛋白仲係透明嘅，點食呀？":["review",648219,16457,624194,15804],
-  "隻蛋煎到硬晒，篤極都冇蛋黃流出嚟。":["review",664676,18155,639998,17371],
-  "再煮耐少少會啱我多啲。":["review",682831,12800,657369,12277],
-  "個口感啱啱好！":["review",695631,9796,669646,9535],
-  "下次早少少撈起吖。":["review",705427,9143,679181,8751],
-  "今次個口感啱晒，你記得喎！":["review",714570,14237,687932,13714],
-  "上次太硬身呀。":["review",728807,9273,701646,9012],
-  "上次太腍呀。":["review",738080,5616,710658,5486],
-  "咬落仲係硬芯，咁快就撈起？":["review",743696,13453,716144,12930],
-  "我想食腍啲，仲咁硬，咬唔開呀。":["review",757149,15282,729074,14628],
-  "煮到一夾就斷，腍得滯喇。":["review",772431,12539,743702,12147],
-  "我想食硬身麵呀，呢碗腍到一夾就斷。":["review",784970,13322,755849,12930],
-  "下次畀多啲湯我吖。":["review",798292,12669,768779,12147],
-  "啖湯好鮮甜！":["review",810961,4702,780926,4702],
-  "下次少返啲湯就啱喇。":["review",815663,11494,785628,10971],
-  "今次啲湯啱啱好，多謝晒！":["review",827157,17241,796599,16588],
-  "上次湯少咗呀。":["review",844398,9143,813187,8751],
-  "上次湯多咗呀。":["review",853541,12147,821938,11755],
-  "得個碗底有湯，唔該畀多啲湯我吖。":["review",865688,15543,833693,14890],
-  "啲湯滿到瀉出嚟，啲餸游晒水喇。":["review",881231,14759,848583,14106],
-  "我叫少湯㗎，咁滿點拎返埋位呀？":["review",895990,15282,862689,14628],
-  "早晨呀！你阿爺話今日到你睇舖。試杯熱奶茶先，少奶吖，唔該。":["chan",102529,23379],
-  "嗯，茶夠香。聽朝幫我留埋個菠蘿油，我坐窗邊等。":["chan",125908,19200],
-  "聽朝幫我留埋個菠蘿油，我坐窗邊等。":["chan",145108,14498],
-  "啱啱收完花，熱到成身汗。凍檸茶少甜少冰，唔該晒！":["yan",116114,21290],
-  "夠晒凍！我擺低咗枝花畀你，祝你開張大吉。":["yan",137404,15282],
-  "三點三喇喎！畀個菠蘿油我。記住熱辣辣，夾塊凍牛油呀。":["wing",101223,20637],
-  "嘩，塊牛油啱啱溶，正呀！我同班行家講聲，友心開返喇。":["wing",121860,20114],
-  "預咗我個菠蘿油未呀？熱奶茶少奶都要呀。":["chan",159606,23249],
-  "阿爺以前留低把遮喺度。你睇吓門口，柄上面刻住個心形茶杯嘜頭。":["chan",182855,31477],
-  "熱檸茶走甜，牛油多士烘燶少少，唔該。":["ho",99003,15543],
-  "落親雨，成間舖就係陣麵包香。你阿爺塊舊門簾我攞返去補吓。":["ho",114546,24686],
-  "啱啱沖好筒菲林，飲杯凍奶茶先，少冰呀。":["yu",96653,20898],
-  "我影到隻貓瞓咗喺門口。下次曬多張畀你吖！":["yu",117551,18416],
-  "啱啱交更。熱鴛鴦搭個奶醬多，食完返屋企瞓覺。":["wing",141974,18939],
-  "夜晚條街靜到聽到部雪櫃響，朝早就係你哋開閘嘅聲。":["wing",160913,22726],
-  "早晨！今日照舊呀，唔該。":["chan",214332,9665],
-  "記性幾好喎！我帶咗份報紙嚟，一齊睇吓。":["chan",223997,16457],
-  "飛砂走奶，搭個菠蘿油。飲完要返去整把風扇。":["kei",115198,16979],
-  "呢隻杯真係耐用，跌過幾次都冇崩口。":["kei",132177,14890],
-  "凍奶茶少冰，再加一份太陽蛋多士，唔該。":["yu",135967,18416],
-  "個蛋黃好靚呀！等我影張相先。":["yu",154383,13584],
-  "等我影張相先。":["yu",167967,13192],
-  "凍檸茶少甜少冰，今日加塊奶油多。":["yan",152686,14237],
-  "花墟今日啲薑花好靚，送兩枝畀你擺喺窗邊。":["yan",166923,18286],
-  "照舊啦，食飽仲要幫個客改條裙。":["ho",139232,15020],
-  "你睇，塊門簾穿窿嗰度我繡返個紅心上去。":["ho",154252,16849],
-  "杯熱咖啡，少奶。今日我幫你換風扇粒螺絲。":["kei",147067,21682],
-  "得喇，聽吓把風扇，冇再咯咯聲。":["kei",168749,12800],
-  "照舊，唔該！梗係記得我唔要咁甜啦。":["yan",185209,14890],
-  "陳伯今日陪個孫去學游水，叫我話你知聽朝見。":["yan",200099,19069],
-  "嚟杯凍鴛鴦少甜，仲有份奶醬多。你睇我帶咗咩嚟？":["yu",181159,20506],
-  "呢張係重開嗰朝影嘅，玻璃倒影入面仲見到你阿爺笑緊。":["yu",201665,23118],
-  "照舊呀！昨日個孫終於敢放手游喇。":["chan",240454,14890],
-  "個孫問我點解成日嚟。我話，呢度有人知我杯茶落幾多奶。":["chan",255344,23379],
-  "熱奶茶，茶濃啲。再嚟份太陽蛋多士呀。":["wing",183639,15804],
-  "嘩，出面落狗屎，借把遮先！夜晚交更拎返過嚟。":["wing",199443,17241],
-  "熱檸茶走甜，今日淨係要杯嘢得喇。":["ho",171101,14106],
-  "見到阿榮攞住你哋把遮，遠一遠都認得。":["ho",185207,17110],
-  "老規矩，照舊呀！":["kei",181549,6792],
-  "招牌仲襟用過我。今晚開燈，成條街都會見到個心。":["kei",188341,23379],
-  "照舊，唔該！個太陽蛋整靚啲呀。":["yu",224783,13322],
-  "大家約好咗收舖前嚟影張大合照。":["yu",238105,13845],
-  "照舊。食完等埋你阿爺嚟影相，一個都唔少得。":["chan",278723,20637],
-  "你阿爺話杯茶交畀你，佢終於可以同我坐低慢慢嘆喇。":["chan",299360,23249],
-  "聞到陣沙嗲味，泊埋架車就衝咗入嚟。沙嗲牛肉麵，麵硬啲呀！":["wing",216684,23510],
-  "以前揸通宵，一到六點九就掛住你阿爺呢味。":["wing",240194,17763],
-  "餐蛋麵，唔該！個蛋黃留返俾我篤穿佢。":["yu",251950,18939],
-  "影低先！呢隻花碗同我細個張相入面嗰隻一樣。":["yu",270889,25339],
-  "一碗火腿通粉，煮腍啲，走青。我啱啱送完個孫返學。":["ho",202317,18939],
-  "細個阿媽一人叫一碗，會將佢嗰份火腿夾晒畀我。":["ho",221256,17633],
-  "今朝轉吓口味，火腿通粉，少湯。杯奶茶都係少奶。":["chan",322609,21159],
-  "嗱，食到碗底先見到個心。你阿爺以前成日用呢招哄個孫食晒。":["chan",343768,28473],
-  "畀碗沙嗲牛肉麵我，走青呀。凍檸茶少甜，唔該。":["yan",219168,21420],
-  "以前我阿媽賣報紙，就喺嗰邊張枱食早餐。小魚張相影到佢呀！":["yan",240588,27037],
-  "部麵爐好唔好用？畀個餐蛋麵我試吓，少湯。":["kei",211720,20114],
-  "個篩柄有兩個窿，係我老竇幫你阿爺換過兩次鉚釘。":["kei",231834,24163],
-  "餐蛋麵，麵腍啲，走青。熱檸茶走甜吖。":["ho",238889,14628],
-  "相入面嗰個紮孖辮嘅咪係我囉！隔籬嗰個着碎花衫嘅係你婆婆。":["ho",253517,30041],
-  "照舊喇，今日我同何太搭張枱。":["wing",257957,17633],
-  "原來未揸的士嗰陣，已經喺度食緊早餐。":["wing",275590,16849],
-  "杯凍奶茶少冰，加碗沙嗲牛肉麵，唔該。":["yu",296228,18024],
-  "送本相簿畀你。尾頁留空咗，等你貼埋今日嗰張。":["yu",314252,16588],
-  "一杯凍奶茶，少冰吖。咦，呢個係八毫米菲林罐喎！":["yu",330840,17371],
-  "等我問吓戲院個朋友，佢屋企好似仲有部機。":["yu",348211,29388],
-  "熱咖啡少奶，加份奶醬多。個罐畀我睇一眼。":["sing",126563,16326],
-  "呢行字係你婆婆寫㗎，佢以前成日過嚟借我支紅筆。":["sing",142889,18677],
-  "我係小魚個朋友阿詩。凍鴛鴦少甜，奶油多，唔該。":["sze",130349,20245],
-  "齒孔爛咗兩格，駁得返。你搵定幅白牆啦。":["sze",150594,14628],
-  "熱奶茶濃啲，火腿通粉腍啲。我整櫈嗰陣識你阿爺㗎。":["yung",116506,22335],
-  "反轉張櫈睇吓，「勇」同「心」兩個字都仲喺度。":["yung",138841,15804],
-  "照舊呀。幅牆有花紋，點放戲呀？":["ho",283558,11233],
-  "等我搵幅白布，四隻角車條繩畀你綁。":["ho",294791,15804],
-  "齋啡一杯，個菠蘿油幫我夾厚啲。":["kei",255997,20114],
-  "我舖頭有四隻夾，唔使釘穿你阿爺幅牆。":["kei",276111,18677],
-  "凍奶茶少冰少甜，再加奶油多呀。":["lam",107230,15412],
-  "你哋套戲叫咩名？等我畫張海報。":["lam",122642,16065],
-  "叫我阿森就得。凍檸茶走冰，沙嗲牛肉麵硬啲，唔該。":["sam",134791,25992],
-  "綁塊布易啫，平時我哋張練波網都係咁拉㗎。":["sam",160783,19330],
-  "一杯齋啡。張海報留行位畀我吖。":["fai",103706,12147],
-  "片名寫「北河街，早晨」。最底加多四隻字，街坊免費。":["fai",115853,24033],
-  "凍檸茶少冰，份多士加隻太陽蛋。嗰個係咪芳姨？":["fat",119117,17633],
-  "我細個跟阿媽上酒樓，佢會收埋最後一籠馬拉糕畀我。":["fat",136750,22726],
-  "熱檸茶少甜，太陽蛋多士。你阿爺成日嚟我度偷師。":["fong",117681,21159],
-  "試吓嚿馬拉糕。開張嗰朝，你婆婆就係捧住成籠嚟。":["fong",138840,21159],
-  "我又嚟喇，照舊吖。菲林駁好咗。":["sze",165222,11363],
-  "見到個蒸籠呀！不過部機行得太快，個個行路都似跑步。":["sze",176585,20898],
-  "齋啡，餐蛋麵少湯。師傅叫我過嚟幫手睇吓部機。":["long",134791,23771],
-  "條皮帶鬆晒。今晚我去鴨寮街搵條啱嘅。":["long",158562,16457],
-  "等陣要送件，凍鴛鴦少冰，加個菠蘿油。":["kit",103182,14106],
-  "咪使搵喇！我啱啱送咗盒皮帶去街尾間電器舖。":["kit",117288,22465],
-  "照舊啦。部機擺邊好？":["yung",154645,9404],
-  "鋸塊斜木墊高兩分，啱啱好射正幅布。":["yung",164049,17894],
-  "熱鴛鴦，太陽蛋多士。畫面嗰架係我師傅揸過嘅巴士！":["lok",103706,22073],
-  "舊車閂門會嘆一啖氣，等我學畀你聽。":["lok",125779,16588],
-  "熱咖啡同牛油多士，烘燶少少。我喺樓上賣唱片。":["mei",117549,19722],
-  "我有張舊碟，頭幾秒有街市聲。我攞部唱機落嚟試吓。":["mei",137271,20506],
-  "熱檸茶走甜，一個菠蘿油。做咩個個咁靜呀？":["fung",110757,15935],
-  "不如一路播一路講？套戲入面啲人，呢度個個都識。":["fung",126692,18155],
-  "凍檸茶少甜，奶醬多。錄好未？我淨係嗌一次㗎。":["lin",110890,18416],
-  "菜心靚呀，兩斤平啲呀！你睇，出面真係有人想買。":["lin",129306,20898],
-  "照舊，唔該。我想錄埋你沖茶。":["mei",157777,12408],
-  "茶撞落個壺嗰陣，好似落咗兩秒大雨咁。":["mei",170185,16196],
-  "杯鴛鴦跟份奶醬多。等我扮收音機報路。":["wing",292439,18547],
-  "沿住欽州街慢駛，因為有位司機落咗車食多士！":["wing",310986,22335],
-  "照舊。字粒排好晒，爭個座位號碼。":["sing",161566,14237],
-  "卡位梗係寫「卡」啦，摺櫈就寫「加」。":["sing",175803,13322],
-  "淨係凍鴛鴦少甜就得。張飛我想親手撕。":["sze",197483,17241],
-  "多印一張呀，第一行正中，我想留畀一個人。":["sze",214724,16196],
-  "照舊吖，今日練完波成隊話要嚟。":["sam",180113,13192],
-  "我叫佢哋自己帶櫈仔，最矮嗰幾個坐頭排。":["sam",193305,18024],
-  "熱奶茶少奶，牛油多士呀。張舊報紙你睇唔睇？":["mui",104096,23249],
-  "你睇相下面行細字。開張嗰日，係你婆婆問人借部機。":["mui",127345,22857],
-  "照舊呀。我將最後嗰幾格放大咗。":["yu",377599,12147],
-  "睇吓櫥窗塊玻璃，映到半個人，仲有條孖辮。":["yu",389746,20767],
-  "照舊。呢條孖辮我點會唔認得呀？":["fong",159999,13453],
-  "佢話要影低晒成條街，等未出世嘅孫都有得睇。":["fong",173452,16457],
-  "熱檸茶走甜，加奶油多。夜晚我要返醫院，睇唔到添。":["ching",100309,19330],
-  "咁早開門，不如留場朝早畀我哋？我買頭一張飛。":["ching",119639,28082],
-  "照舊呀，放映機個掣換好喇。":["long",175019,14237],
-  "開早場，我一定較定兩個鬧鐘。":["long",189256,14237],
-  "熱鴛鴦就夠。早場？我交完更啱啱好！":["wing",333321,14237],
-  "你貼張手寫紙上門口，我幫你叫埋班師兄。":["wing",347558,17241],
-  "照舊啦，我送咗紮花畀帶位嗰個。":["yan",267625,14759],
-  "個個望住塊銀幕，可能冇人記得望吓佢。":["yan",282384,18286],
-  "熱咖啡一杯。今晚播完條街，再播你沖茶嗰段。":["mei",186381,17241],
-  "片尾留幾秒空白，等大家自己接落去。":["mei",203622,15282],
-  "照舊吖，開場前俾我坐低一陣先。":["sze",230920,13584],
-  "張寫住「帶位」嘅飛，其實係畀我自己。第一次可以由頭坐到散場。":["sze",244504,22726],
-  "照舊呀，等我坐多一陣。片尾嗰兩秒雨聲好熟。":["ching",147721,17371],
-  "係你沖茶？我返夜更成日都係聽住呢把聲等天光。":["ching",165092,21551],
-  "照舊呀。你阿爺話仲差一格未影。":["chan",372241,13192],
-  "梗係影你啦！成日匿喺收銀機後面，出嚟吖。":["chan",385433,16196],
-  "照舊。今次我較好自拍，大家一齊睇鏡頭。":["yu",410513,19069],
-  "唔使企到咁直，照平時咁嗌一句「入嚟坐吖」就得。":["yu",429582,18416],
-  "收工喇！沙嗲牛肉麵，硬身，唔該。":["wing",364799,12930],
-  "食飽先返去瞓，聽朝見！":["wing",377729,10579],
-  "沙嗲牛肉麵，硬身，唔該。":["wing",388308,14628],
-  "我要火腿通粉，腍啲走青，留返個窗邊位畀我吖。":["ho",310595,16196],
-  "下次拎埋條褲嚟，我幫你改短。":["ho",326791,11363],
-  "餐蛋麵，少湯，跟杯凍奶茶少冰。":["yu",447998,13453],
-  "食完趕去沖菲林，晏啲拎相畀你睇。":["yu",461451,13714],
-  "今朝要去開閘，麻煩你畀個餐蛋麵，走青。":["kei",294788,20637],
-  "個麵篩仲好襟用喎。得閒過嚟飲茶呀！":["kei",315425,16065],
-  "一碗火腿通粉，少湯。奶茶少奶。":["chan",401629,14759],
-  "我留咗份報紙喺度，等下一位睇。":["chan",416388,15412],
-  "啱啱去完花墟，畀碗沙嗲牛肉麵我，唔該。":["yan",300670,16326],
-  "今日啲劍蘭開得好靚，得閒行過嚟睇吓。":["yan",316996,16326],
-  "早晨！照舊吖，唔該。":["order",373808,10449,361660,10057],
-  "食完呢餐，一日都精神晒。":["order",384257,10318,371717,10057],
-  "行到攰，坐陣先。麻煩你，照舊。":["order",394575,17241,381774,16457],
-  "真係邊度都唔夠呢度坐得舒服。":["order",411816,14628,398231,13975],
-  "今日咁啱有時間，照舊啦！":["order",426444,12539,412206,12147],
-  "聽日又見喇，記得留返個位畀我。":["order",438983,18416,424353,17633],
-  "係呀，仲記得我鍾意食咩！":["order",457399,11363,441986,10971],
-  "梗係講多次畀你聽啦。":["order",468762,12800,452957,12408],
-  "差少少！我今日想食呢份呀。":["order",481562,10188,465365,9796],
-  "絲襪奶茶（少奶） ＋ 菠蘿油":["chan",431800,13975],
-  "凍檸茶（少甜、少冰） ＋ 奶油多":["yan",333322,13584],
-  "熱鴛鴦 ＋ 奶醬多":["wing",402936,10579],
-  "凍奶茶（少冰） ＋ 太陽蛋多士":["yu",475165,13584],
-  "熱檸茶（走甜） ＋ 牛油多士（烘燶少少）":["ho",338154,18024],
-  "齋啡 ＋ 菠蘿油":["kei",331490,11494],
-  "熱鴛鴦 ＋ 太陽蛋多士":["lok",142367,12930],
-  "凍檸茶（少甜） ＋ 奶醬多":["lin",150204,13061],
-  "熱檸茶（走甜） ＋ 奶油多":["ching",186643,12930],
-  "凍鴛鴦（少冰） ＋ 菠蘿油":["kit",139753,16588],
-  "絲襪奶茶（少奶） ＋ 牛油多士":["mui",150202,16979],
-  "齋啡 ＋ 牛油多士（烘燶少少）":["fai",139886,16979],
-  "凍奶茶（少甜、少冰） ＋ 奶油多":["lam",138707,13975],
-  "熱咖啡（少奶） ＋ 奶醬多":["sing",189125,12930],
-  "凍檸茶（少冰） ＋ 太陽蛋多士":["fat",159476,15673],
-  "熱檸茶（走甜） ＋ 菠蘿油":["fung",144847,13584],
-  "凍鴛鴦（少甜） ＋ 奶油多":["sze",267230,12277],
-  "絲襪奶茶（茶濃啲） ＋ 火腿通粉（腍啲）":["yung",181943,16196],
-  "凍檸茶（走冰） ＋ 沙嗲牛肉麵（硬啲）":["sam",211329,16849],
-  "熱檸茶（少甜） ＋ 太陽蛋多士":["fong",189909,13192],
-  "齋啡 ＋ 餐蛋麵（少湯）":["long",203493,11102],
-  "熱咖啡 ＋ 牛油多士（烘燶少少）":["mei",218904,21682]
-};
-
-return {guestCues};})();
-
-// game/audio/counter.js
-const M115=(()=>{
-// Read only complete combinations of written phrases. A new, unrecorded line
-// must never play somebody else's food order, or half a sentence.
-const {guestCues}=M116;
-const {highVoices,voiceDemo}=M104;
-
-const phrases=new Map();
-for(const text of Object.keys(guestCues)){
-  if(!phrases.has(text[0]))phrases.set(text[0],[]);
-  phrases.get(text[0]).push(text);
-}
-for(const choices of phrases.values())choices.sort((a,b)=>b.length-a.length);
-const pace={chan:.925,yan:1.022,wing:.973,yu:1.063,ho:.94,kei:1.047,lok:.99,lin:.971,ching:1.013,
-  kit:1.074,mui:.913,fai:.95,lam:1.044,sing:.92,fat:1.024,fung:.945,sze:1.035,yung:.94,
-  sam:1.008,fong:.962,long:1.054,mei:1.002};
-function speechPlan(text,id){
-  const high=highVoices.includes(id);
-  function split(at){
-    if(at===text.length)return [];
-    if(at&&(text[at]===' '||text[at]==='。'))return split(at+1);
-    for(const line of phrases.get(text[at])||[]){
-      if(!text.startsWith(line,at))continue;
-      const rest=split(at+line.length);
-      if(!rest)continue;
-      const cue=guestCues[line],pair=cue.length===5,i=pair&&high?3:1;
-      return [{line,pack:cue[0]+(pair?(high?'-h':'-l'):''),start:cue[i],size:cue[i+1]},...rest];
-    }
-    return null;
-  }
-  return text?split(0):null;
-}
-function localCantonese(){
-  try{
-    if(typeof window.SpeechSynthesisUtterance!=='function')return;
-    return window.speechSynthesis?.getVoices().find(v=>v.localService===true&&
-      /^(?:yue|zh-yue|zh-(?:(?:hant|hans)-)?hk)(?:-|$)/i.test(v.lang.replaceAll('_','-')));
-  }catch{}
-}
-const fileList=new Map();
-function asset({pack,start}){
-  const el=document.getElementById('voice-'+pack);
-  if(el.dataset.src)return el.dataset.src;
-  if(!fileList.has(pack))fileList.set(pack,JSON.parse(el.dataset.files));
-  return fileList.get(pack)[start];
-}
-async function readPack(url){
-  let bytes;
-  if(url.startsWith('data:')){
-    const data=atob(url.slice(url.indexOf(',')+1));
-    bytes=new Uint8Array(data.length);
-    for(let i=0;i<data.length;i++)bytes[i]=data.charCodeAt(i);
-  }else{
-    const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),9000);
-    try{
-      const r=await fetch(url,{credentials:'omit',signal:abort.signal});
-      if(!r.ok)throw Error('Voice download');
-      bytes=new Uint8Array(await r.arrayBuffer());
-      // A stale CDN or a captive portal must not turn old offsets into the
-      // wrong words. Web Crypto is optional in plain HTTP previews.
-      const hash=new URL(url,location.href).searchParams.get('v');
-      if(hash&&globalThis.crypto?.subtle){
-        const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
-        if(Array.from(digest.slice(0,5),x=>x.toString(16).padStart(2,'0')).join('')!==hash)
-          throw Error('Different voice version');
-      }
-    }finally{clearTimeout(timer)}
-  }
-  if(bytes[0]!==255)throw Error('Invalid voice file');
-  return bytes;
-}
-function guestVoice(prefs,mix){
-  // Only keep compressed audio in memory. Decode just what is being spoken.
-  const loaded=new Map(),pending=new Map();
-  let active=null,unlocked=false,player;
-  function fetchPack(clip){
-    const url=asset(clip);
-    const name=url.startsWith('data:')?clip.pack:url;
-    if(loaded.has(name))return Promise.resolve(loaded.get(name));
-    if(!pending.has(name)){
-      const request=readPack(url).then(bytes=>{
-        loaded.set(name,bytes);
-        if(loaded.size>(name===url?32:9))loaded.delete(loaded.keys().next().value);
-        return bytes;
-      }).finally(()=>pending.delete(name));
-      pending.set(name,request);
-    }
-    return pending.get(name);
-  }
-  function prepare(text,id){
-    if(!prefs.voice||prefs.quiet||document.hidden)return;
-    for(const clip of speechPlan(text,id)||[])fetchPack(clip).catch(()=>{});
-  }
-  function stop(state='stop'){
-    // A late HTTP reply must not start the previous guest after a view change.
-    const old=active;
-    active=null;
-    if(!old)return;
-    clearTimeout(old.timer);
-    try{old.cleanup?.()}catch{}
-    old.report?.(state);
-  }
-  function apply(){
-    if(prefs.quiet||document.hidden||(!prefs.voice&&!active?.preview))stop();
-  }
-  function unlock(){unlocked=true}
-  function say(text,{id='',far=false,preview=false,report,onPlay}={}){
-    if(prefs.quiet||document.hidden||(!preview&&(!prefs.voice||!unlocked)))return;
-    if(far&&active)return;
-    stop();
-    const token=active={preview,report},rate=far?1.055:pace[id]||1;
-    const current=()=>active===token;
-    const end=()=>{if(current())stop('done')};
-    const fail=()=>{if(current())stop('failed')};
-    const {ctx,master,tables}=mix();
-    const start=(duration,type)=>{
-      if(!current())return;
-      clearTimeout(token.timer);
-      token.timer=setTimeout(end,Math.max(6000,(duration+2)*1000));
-      tables?.duck(.6);
-      report?.(type);
-      onPlay?.(duration);
-    };
-    // For unrecorded custom lines or unavailable packs, explicitly pick an
-    // installed HK/Yue voice. Never ask the system for its default language.
-    function native(){
-      if(!current())return;
-      const voice=localCantonese();
-      if(!voice)return fail();
-      try{
-        const line=new window.SpeechSynthesisUtterance(text);
-        line.voice=voice;line.lang=voice.lang;line.pitch=1;line.rate=rate;line.volume=far?.28:.7;
-        line.onstart=()=>start(1+text.length*.29,'native');
-        line.onend=end;line.onerror=fail;
-        token.cleanup=()=>{
-          line.onstart=line.onend=line.onerror=null;
-          window.speechSynthesis.cancel();
-        };
-        window.speechSynthesis.speak(line);
-      }catch{fail()}
-    }
-    function media(plan,bytes){
-      // Keep one element for the entire utterance. Starting an ordinary URL
-      // inside the gesture works on devices without Web Audio or Blob playback.
-      if(!current())return;
-      try{
-        player??=new window.Audio();
-        const el=player;
-        const blob=bytes?URL.createObjectURL(new Blob([bytes],{type:'audio/mpeg'})):null;
-        let at=0;
-        const release=()=>{
-          el.onended=el.onerror=el.onplaying=null;
-          el.pause();el.removeAttribute('src');el.load();
-          if(blob)URL.revokeObjectURL(blob);
-        };
-        const problem=()=>{
-          if(!current()||token.cleanup!==release)return;
-          token.cleanup=null;release();if(at)fail();else native();
-        };
-        token.cleanup=release;
-        const next=()=>{
-          if(!current())return;
-          const clip=plan[at];
-          el.src=blob||asset(clip);
-          el.volume=far?.22:.79;el.playbackRate=rate;
-          el.onplaying=()=>start((Number.isFinite(el.duration)?el.duration:clip.size/5000)/rate,'media');
-          el.onended=()=>{if(current()&&!blob&&++at<plan.length)next();else end()};
-          el.onerror=problem;
-          el.play()?.catch(problem);
-        };
-        next();
-      }catch{token.cleanup?.();token.cleanup=null;native()}
-    }
-    async function play(){
-      report?.('loading');
-      token.timer=setTimeout(fail,12500);
-      const plan=speechPlan(text,id);
-      if(!plan)return native();
-      const direct=!asset(plan[0]).startsWith('data:');
-      if(direct&&!ctx)return media(plan);
-      try{
-        const tracks=await Promise.all(plan.map(fetchPack));
-        if(!current())return;
-        const bytes=new Uint8Array(plan.reduce((n,c)=>n+c.size,0));
-        let pos=0;
-        for(const [i,{start:offset,size}] of plan.entries()){
-          const data=direct?tracks[i]:tracks[i].subarray(offset,offset+size);
-          if(data.length!==size||data[0]!==255)throw Error('Incomplete clip');
-          bytes.set(data,pos);pos+=size;
-        }
-        if(ctx&&ctx.state==='running'){
-          try{
-            const buffer=await ctx.decodeAudioData(bytes.buffer.slice(0));
-            if(!current())return;
-            const src=ctx.createBufferSource(),vol=ctx.createGain();
-            src.buffer=buffer;src.playbackRate.value=rate;vol.gain.value=far?.29:1.07;
-            src.connect(vol);vol.connect(master);
-            token.cleanup=()=>{src.onended=null;src.stop();src.disconnect();vol.disconnect()};
-            src.onended=end;src.start();start(buffer.duration/rate,'recorded');return;
-          }catch{token.cleanup?.();token.cleanup=null}
-        }
-        media(plan,direct?null:bytes);
-      }catch{native()}
-    }
-    play().catch(fail);
-  }
-  return {unlock,say,apply,prepare,stop,preview:report=>say(voiceDemo,{preview:true,report}),
-    get active(){return !!active}};
-}
-
-return {speechPlan,localCantonese,guestVoice};})();
-
 // game/audio/tuner.js
-const M117=(()=>{
+const M120=(()=>{
 // Two alternative arrangements. Both follow the house chord changes.
-const {stationsFM}=M96;
+const {stationsFM}=M97;
 function stationIndex(v){
   return Number.isInteger(v)&&v>=0&&v<stationsFM.length?v:0;
 }
@@ -14503,7 +15002,7 @@ function radioBeat(band,j,chord,tune,d,piano,tone,brush,music){
 return {stationIndex,radioBeat};})();
 
 // game/content/cues.js
-const M119=(()=>{
+const M122=(()=>{
 // Start and duration of each voice in tables.mp3. Generated by tools/tables.py.
 const exchanges=[
   ["am", 0.22, 1.79, 2.23, 2.39],
@@ -14527,10 +15026,10 @@ const exchanges=[
 return {exchanges};})();
 
 // game/audio/tables.js
-const M118=(()=>{
+const M121=(()=>{
 // A local two-speaker recording, played as short exchanges at the side tables.
 // Duck this independent background track during foreground dialogue.
-const {exchanges}=M119;
+const {exchanges}=M122;
 const {clamp,rng,pick}=M4;
 function sceneLines(sky,avoid=[]){
   const {wet,hour,busy}=sky;
@@ -14636,7 +15135,7 @@ function tableTalk(ctx,to,prefs){
 return {sceneLines,tableTalk};})();
 
 // game/audio/neighbourhood.js
-const M120=(()=>{
+const M123=(()=>{
 // All street sounds are synthesised through the ambience fader, including the
 // moving minibus. Coordinates are the same ones used to draw the vehicle.
 const {clamp,rng}=M4;
@@ -14743,13 +15242,13 @@ function neighbourhood(ctx,to,{tone,brush,loop,gain,brown,white}){
 return {neighbourhood};})();
 
 // game/audio/sound.js
-const M114=(()=>{
+const M119=(()=>{
 // Original effects and music, plus bundled Cantonese conversations.
-const {guestVoice}=M115;
+const {guestVoice}=M105;
 const {rng,clamp,mix,TAU}=M4;
-const {radioBeat,stationIndex}=M117;
-const {tableTalk}=M118;
-const {neighbourhood}=M120;
+const {radioBeat,stationIndex}=M120;
+const {tableTalk}=M121;
+const {neighbourhood}=M123;
 const progression=[
   [41,57,60,64,67],[41,57,60,64,67],[45,55,60,64,69],[50,54,60,64,69],
   [43,53,57,62,65],[48,52,58,62,67],[41,57,60,64,69],[48,55,58,62,64],
@@ -14766,7 +15265,8 @@ const hz=m=>440*2**((m-69)/12);
 function soundEngine(prefs){
   let channel=0;
   let ctx,master,sfx,ambience,music,brown,white,outdoors,rain,hiss,room,oil,cityAudio,tables;
-  const voice=guestVoice(prefs,()=>({ctx,master,tables}));
+  let speaking=false;
+  const voice=guestVoice(prefs,()=>({ctx,master,tables,foreground}));
   let when=0,beat=0,ambientAt=0,active=false,wet=0,nextStep=0;
   const rand=rng(4998),voices=[];
   function noiseBuffer(brown){
@@ -14835,18 +15335,26 @@ function soundEngine(prefs){
   function gain(bus,value,tau=.09){
     if(bus)bus.gain.setTargetAtTime(value,ctx.currentTime,tau);
   }
+  // Work effects and radio share the room, but never the guest volume.
+  function foreground(enabled){
+    speaking=enabled;
+    if(!ctx)return;
+    const tau=enabled?.026:.205;
+    gain(music,prefs.music?(enabled?.245:.67):0,tau);
+    gain(sfx,prefs.sfx?(enabled?.54:.84):0,tau);
+    gain(ambience,prefs.ambience?(enabled?.32:.65):0,tau);
+  }
   function apply(){
     voice.apply();
     if(!ctx)return;
     tables?.apply();
     gain(master,prefs.quiet||document.hidden?0:.72,.04);
-    gain(music,prefs.music?.67:0);
-    gain(sfx,prefs.sfx?.84:0);
-    gain(ambience,prefs.ambience?.65:0);
+    foreground(speaking);
     gain(outdoors,.08+wet*.051,.73);gain(rain,.058*wet,.41);gain(room,.024);
   }
   function start(){
     voice.unlock();
+    if(ctx?.state==='closed')ctx=null;
     if(ctx){if(ctx.state==='suspended'||ctx.state==='interrupted')ctx.resume().catch(()=>{});return}
     try{
       const Audio=window.AudioContext||window.webkitAudioContext;
@@ -15002,13 +15510,13 @@ const {streetLife}=M47;
 const {createCook}=M80;
 const {cameraRig}=M87;
 const {controls}=M90;
-const {soundEngine}=M114;
-const {readPrefs,loadGame}=M95;
+const {soundEngine}=M119;
+const {readPrefs,loadGame}=M96;
 const {initialState,accept,nextMove,nextStation,ticket,remember,takeStep,serve,finish,tomorrow}=M63;
 const {arrive,advance,interval,greet,openDay}=M68;
 const {takeProfile}=M73;
 const {neighbours}=M33;
-const {initWebApp,webApp}=M94;
+const {initWebApp,webApp}=M95;
 
 function pauseForPaint(){
   return new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
